@@ -1,0 +1,72 @@
+module sh.sysl.terminal.settings
+
+import sysl.fs.{remove_dir_all, temp_dir, write_text}
+import sysl.path.join
+
+@test("an empty file is the defaults, and nothing is wrong with it")
+empty()
+    val l = parse_settings("")
+
+    assert(l.settings == default_settings(), "defaults")
+    assert(l.problems.len() == 0, "no problems")
+end empty
+
+@test("every setting is read")
+every_setting()
+    val l = parse_settings("# mine\n\nfont = Monaco\n size=15 \r\nscrollback = 500\noption_as_meta = yes\n" +
+                           "wheel_arrows = no\ntheme = dark\n")
+
+    assert(l.problems.len() == 0, "no problems")
+    assert(l.settings == Settings("Monaco", 15, 500, true, false, Look.Dark), "all six")
+end every_setting
+
+@test("a bad line is reported by its number and costs only itself")
+bad_lines()
+    val l = parse_settings("size = big\nscrollback = 200\ntheme = blue\ncolour = red\nnonsense\noption_as_meta = maybe")
+
+    assert_eq(l.problems.len(), 5usize)
+    assert_eq(l.problems[0], "line 1: size is a whole number from 6 to 72, not 'big'")
+    assert_eq(l.problems[1], "line 3: theme is system, light or dark, not 'blue'")
+    assert_eq(l.problems[2], "line 4: there is no setting 'colour'")
+    assert_eq(l.problems[3], "line 5: 'nonsense' is not 'name = value'")
+    assert_eq(l.problems[4], "line 6: option_as_meta is yes or no, not 'maybe'")
+    assert_eq(l.settings.scrollback, 200)
+    assert_eq(l.settings.size, DEFAULT_SIZE)
+end bad_lines
+
+@test("a number at either end of its range is taken, and one past it is not")
+ranges()
+    assert_eq(parse_settings("size = 6").settings.size, 6)
+    assert_eq(parse_settings("size = 72").settings.size, 72)
+    assert_eq(parse_settings("size = 5").problems.len(), 1usize)
+    assert_eq(parse_settings("size = 73").problems.len(), 1usize)
+    assert_eq(parse_settings("scrollback = 0").settings.scrollback, 0)
+    assert_eq(parse_settings("scrollback = -1").problems.len(), 1usize)
+    assert_eq(parse_settings("size = 99999999999999999999").problems.len(), 1usize)
+end ranges
+
+@test("the last of two lines counts, and a value may hold an equals sign")
+twice()
+    assert_eq(parse_settings("size = 9\nsize = 10").settings.size, 10)
+    assert_eq(parse_settings("font = /a=b.ttf").settings.font, "/a=b.ttf")
+end twice
+
+@test("a file that is absent is the defaults, and one that cannot be read is reported")
+files()
+    val dir = temp_dir("terminal-settings").unwrap()
+    val absent = load_settings(join(dir, "none"))
+
+    assert(absent.settings == default_settings() && absent.problems.len() == 0, "absent")
+
+    // A directory is there and is not text.
+    val unreadable = load_settings(dir)
+
+    assert(unreadable.settings == default_settings(), "defaults")
+    assert_eq(unreadable.problems.len(), 1usize)
+
+    val file = join(dir, "settings")
+
+    write_text(file, "size = 20\n").unwrap()
+    assert_eq(load_settings(file).settings.size, 20)
+    remove_dir_all(dir).unwrap()
+end files

@@ -1,0 +1,54 @@
+module sh.sysl.terminal.links
+
+import sysl.fs.{read_text, remove_dir_all, temp_dir, write_text}
+import sysl.path.join
+import sysl.time.{millis, monotonic, seconds, sleep}
+
+// A stand-in for the browser: a script that writes down what it was given.
+private stand_in(dir: string) -> string
+    val file = join(dir, "opener")
+
+    write_text(file, "#!/bin/sh\nprintf '%s:%s' \"$#\" \"$1\" > \"$0.tmp\"\nmv \"$0.tmp\" \"$0.got\"\n", 0o755).unwrap()
+    file
+end stand_in
+
+private finish(o: &Opener)
+    val deadline = monotonic() + seconds(10)
+
+    while o.tidy() > 0 && monotonic() < deadline
+        sleep(millis(5))
+
+    assert_eq(o.tidy(), 0)
+end finish
+
+@test("the address is the opener's one argument, whatever a shell would make of it")
+one_argument()
+    val dir = temp_dir("terminal-links").unwrap()
+    val file = stand_in(dir)
+    val o = opener(file)
+    val uri = "https://example.com/?a=1&b=$(touch${IFS}pwned);`id`|x'\"*"
+
+    o.open(uri).unwrap()
+    finish(o)
+    assert_eq(read_text(s"${file}.got").unwrap(), s"1:${uri}")
+    remove_dir_all(dir).unwrap()
+end one_argument
+
+@test("what is not a web or mail address starts nothing")
+refused()
+    val dir = temp_dir("terminal-links").unwrap()
+    val file = stand_in(dir)
+    val o = opener(file)
+
+    for bad in ["file:///Applications/Calculator.app", "/etc/passwd", "-a", "javascript:x", "https://a b"]
+        assert(o.open(bad).is_err(), bad)
+
+    assert_eq(o.tidy(), 0)
+    assert(read_text(s"${file}.got").is_err(), "it never ran")
+    remove_dir_all(dir).unwrap()
+end refused
+
+@test("an opener that is not there is an error and not a crash")
+absent()
+    assert(opener("/nowhere/opener").open("https://example.com").is_err(), "absent")
+end absent

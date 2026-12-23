@@ -1,0 +1,51 @@
+module sh.sysl.terminal.links
+
+import sh.sysl.terminal.safety.may_open
+import sysl.{MacOS, os}
+import sysl.buf.{Buf, buf}
+import sysl.fs.{File, IoError}
+import sysl.process.{Spawned, Stdio, spawn}
+
+// Opening a link in the browser.
+//
+// **The system's opener is started with the address as its one argument**, never through a shell, so
+// nothing in an address can be read as anything but an address.
+
+struct Opener
+    // The program that opens an address, and what it is given before the address.
+    private program: string
+
+    // The openers started and not yet seen to have ended.
+    private running: Buf[&Spawned]
+
+    /** Opens `uri`, or says why not. Does not wait for the browser. */
+    open(*self, uri: string) -> Result[unit, string]
+        if !may_open(uri) then return Err("Only web and mail addresses are opened")
+
+        spawn(self.program, [uri], stdin = Stdio.FromPath("/dev/null"), stdout = Stdio.ToPath("/dev/null"),
+              stderr = Stdio.ToPath("/dev/null")) match
+            Ok(p) ->
+                self.running.push(p)
+                Ok(())
+            Err(e) -> Err(s"The link could not be opened: ${e}")
+    end open
+
+    /** Forgets the openers that have ended. Answers how many are still running. */
+    tidy(*self) -> int
+        var i = 0usize
+
+        while i < self.running.len()
+            // One whose end cannot be asked about is not worth asking again.
+            val over = self.running[i].try_wait() match
+                Ok(how) -> how.is_some()
+                Err(_) -> true
+
+            if over then self.running.remove(i) else i += 1
+
+        int(self.running.len())
+    end tidy
+end Opener
+
+// The opener of this system, or `program` in its place.
+opener(program: string = "") -> &Opener =
+    Opener(if program != "" then program elif os() == MacOS then "/usr/bin/open" else "xdg-open", buf())

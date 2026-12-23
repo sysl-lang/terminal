@@ -1,0 +1,169 @@
+module sh.sysl.terminal.session
+@requires(posix, libc)
+
+import sh.sysl.terminal.settings.default_settings
+import sh.sysl.ui.{Key, Rect, Recorder, press, recorder, render, typed}
+import sysl.buf.{Buf, buf}
+import sysl.process.{Exited, Signalled}
+import sysl.time.{millis, monotonic, seconds, sleep}
+
+// Real programs on real pseudo-terminals, with nothing drawn.
+
+private deaf() -> Ears = Ears(uri -> (), uri -> (), text -> (), () -> ())
+
+private command(program: string, args: []const string, shell: bool = false) -> &Session
+    val b: Buf[string] = buf()
+
+    b.extend(args)
+    start(7, Start(program, b, "/", shell), default_settings(), deaf()).unwrap()
+end command
+
+private until(s: &Session, f: &Fn() -> bool) -> bool
+    val deadline = monotonic() + seconds(10)
+
+    while monotonic() < deadline
+        s.tick()
+
+        if f() then return true
+
+        sleep(millis(5))
+
+    false
+end until
+
+private shows(s: &Session, want: string) -> bool
+    for i in 0..<s.view.term.rows
+        if s.view.term.text(i).contains(want) then return true
+
+    false
+end shows
+
+private keys(s: &Session, c: *Recorder, line: string)
+    c.take_focus(7)
+    c.key(typed(line))
+    c.key(press(Key.Enter))
+    render(s.view, c, Rect(0, 0, 650, 400))
+end keys
+
+@test("the shell is the first full path to a program, or /bin/sh")
+which_shell()
+    assert_eq(shell_among(["/bin/zsh-not-here", "/bin/sh"]), "/bin/sh")
+    assert_eq(shell_among(["", "zsh", "/nowhere"]), "/bin/sh")
+    assert_eq(shell_among(["/bin/cat", "/bin/sh"]), "/bin/cat")
+    assert_eq(shell_among([]), "/bin/sh")
+
+    val s = login_shell()
+
+    assert(s.program.starts_with("/"), "a full path")
+    assert_slice_eq(s.args.view(), ["-l"])
+    assert(s.shell && s.dir == "", "a shell, at home")
+end which_shell
+
+@test("a program that ends as it should has nothing to say, and one that fails says how")
+endings()
+    assert_eq(ending("sh", Exited(0)), "")
+    assert_eq(ending("sh", Exited(3)), "sh ended with exit code 3")
+    assert_eq(ending("sh", Signalled(9)), "sh was ended by signal 9")
+end endings
+
+@test("a program's arguments reach it as they are, and its last words are kept")
+arguments()
+    val s = command("/bin/sh", ["-c", "printf '%s|' \"$@\"; exit 3", "sh", "a b", "$HOME;", "*"])
+
+    assert(until(s, () -> s.over), "it ended")
+    assert_eq(s.fault, "sh ended with exit code 3")
+    assert(shows(s, "a b|$HOME;|*|"), s.view.term.text(0))
+end arguments
+
+@test("a shell answers its keys, and is busy only while it has a job")
+busy_shell()
+    val s = command("/bin/sh", [], true)
+    var c = recorder()
+
+    keys(s, &c, "echo a$((40+2))b")
+    assert(until(s, () -> shows(s, "a42b")), "answered")
+    assert(!s.busy(), "idle")
+
+    keys(s, &c, "sleep 30")
+    assert(until(s, () -> s.busy()), "busy")
+
+    // Ctrl-C is the program's. **It is pressed until it is heard**: the job is a child of the shell a
+    // moment before the shell has handed it the terminal, and a key in that moment is the shell's.
+    var presses = 0
+
+    while s.busy() && presses < 100
+        c.take_focus(7)
+        c.key(press(Key.Typed("c"), ctrl = true))
+        render(s.view, &c, Rect(0, 0, 650, 400))
+        s.tick()
+        sleep(millis(50))
+        presses += 1
+
+    assert(!s.busy(), "idle again")
+
+    keys(s, &c, "exit 0")
+    assert(until(s, () -> s.over), "ended")
+    assert_eq(s.fault, "")
+    assert(!s.busy(), "nothing left to end")
+end busy_shell
+
+@test("a program that is not a shell is busy for as long as it runs")
+busy_program()
+    val s = command("/bin/sleep", ["30"])
+
+    assert(s.busy(), "running")
+    s.hang_up()
+    assert(until(s, () -> s.gone()), "hung up")
+end busy_program
+
+@test("a shell that ends while a job of its own holds the terminal has ended")
+left_behind()
+    val s = command("/bin/sh", ["-c", "trap '' HUP; sleep 20 & exit 0"])
+    val began = monotonic()
+
+    assert(until(s, () -> s.over), "ended")
+    assert(monotonic() - began < seconds(8), "without waiting for the job")
+end left_behind
+
+@test("the title is the program's, cleaned, or else its name")
+titles()
+    val s = command("/bin/sh", ["-c", "printf '\\033]0;he\\tl\\342\\200\\256lo\\007'; sleep 30"])
+
+    assert_eq(s.title(), "sh")
+    assert(until(s, () -> s.title() == "hello"), s.title())
+end titles
+
+@test("a bell is noticed")
+bell()
+    val s = command("/bin/sh", ["-c", "printf '\\007'; sleep 30"])
+
+    assert(until(s, () -> s.rung), "rung")
+end bell
+
+@test("Ctrl-C stops a program that is writing without end, soon")
+flood()
+    val s = command("/bin/sh", ["-c", "yes; echo stopped; sleep 30"])
+    var c = recorder()
+
+    assert(until(s, () -> s.view.term.scrollback_len() > 5000), "flooding")
+
+    // The shell that ran `yes` hears the key too, so it is `yes` ending that is looked for.
+    val began = monotonic()
+
+    c.take_focus(7)
+    c.key(press(Key.Typed("c"), ctrl = true))
+    render(s.view, &c, Rect(0, 0, 650, 400))
+    assert(until(s, () -> s.over), "stopped")
+    assert(monotonic() - began < seconds(3), "soon")
+end flood
+
+@test("a program or a directory that is not there is an error that names it")
+absent()
+    val none: Buf[string] = buf()
+
+    start(7, Start("/nowhere/shell", none, "/", true), default_settings(), deaf()) match
+        Ok(_) -> assert(false, "started")
+        Err(e) -> assert(e.contains("/nowhere/shell"), e)
+
+    assert(start(7, Start("/bin/sh", none, "/nowhere", true), default_settings(), deaf()).is_err(), "no directory")
+end absent

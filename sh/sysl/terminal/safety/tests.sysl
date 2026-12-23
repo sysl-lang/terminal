@@ -1,0 +1,70 @@
+module sh.sysl.terminal.safety
+
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_unchecked
+
+@test("a title loses what controls a terminal and what turns text round, and keeps its characters")
+titles()
+    assert_eq(clean_title("vim — é日本"), "vim — é日本")
+    assert_eq(clean_title("a\nb\x1b[31mc\x07"), "ab[31mc")
+    assert_eq(clean_title("exe\u{202E}gpj.x\u{2066}y\u{85}z"), "exegpj.xyz")
+    assert_eq(clean_title("  \t "), "")
+end titles
+
+@test("a title that is not UTF-8 is made so")
+broken_title()
+    val raw: []u8 = [0x61, 0xFF, 0x62, 0xE2, 0x82]
+    val t = clean_title(from_utf8_unchecked(raw))
+
+    assert(t.starts_with("a\u{FFFD}b"), t)
+end broken_title
+
+@test("a title is cut at two hundred characters, not in the middle of one")
+long_title()
+    val raw: Buf[u8] = buf()
+
+    for _ in 0..<300
+        raw.extend("é".bytes)
+
+    assert_eq(clean_title(from_utf8_unchecked(raw.view())).len, 400usize)
+end long_title
+
+@test("a paste's line ends are Return, once each")
+line_ends()
+    assert_eq(clean_paste("a\nb\r\nc\rd"), "a\rb\rc\rd")
+    assert_eq(clean_paste("\n\n"), "\r\r")
+    assert_eq(clean_paste("\r\n\r\n"), "\r\r")
+    assert_eq(returns_in(clean_paste("a\r\nb\n")), 2)
+    assert_eq(returns_in(clean_paste("one line")), 0)
+end line_ends
+
+@test("a paste cannot carry an escape sequence, nor end its own bracket")
+escapes()
+    assert_eq(clean_paste("a\x1b[201~\rrm"), "a[201~\rrm")
+    assert_eq(clean_paste("\x03\x04\x7f\u{9B}x\ty"), "x\ty")
+end escapes
+
+@test("only web and mail addresses may be opened")
+addresses()
+    for good in ["http://a", "https://example.com/a?b=c#d", "HTTPS://EXAMPLE.COM", "mailto:a@b.c"]
+        assert(may_open(good), good)
+
+    for bad in ["", "http://", "mailto:", "file:///etc/passwd", "javascript:alert(1)", "-a", "--args",
+                "/Applications/Calculator.app", "ssh://host", "x-apple.systempreferences:", " http://a",
+                "http://a b", "http://a\n", "http://é", "data:text/html,x"]
+        assert(!may_open(bad), bad)
+end addresses
+
+@test("an address has a longest length")
+long_address()
+    val b: Buf[u8] = buf()
+
+    b.extend("http://".bytes)
+
+    while b.len() < ADDRESS
+        b.push(u8('a'))
+
+    assert(may_open(from_utf8_unchecked(b.view())), "the longest")
+    b.push(u8('a'))
+    assert(!may_open(from_utf8_unchecked(b.view())), "one longer")
+end long_address

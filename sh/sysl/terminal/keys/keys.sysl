@@ -1,0 +1,71 @@
+module sh.sysl.terminal.keys
+
+// Which keys are the window's own. Every other key is the program's.
+//
+// **They are Command's on a Mac, and Ctrl and Shift together elsewhere**, where Ctrl by itself is
+// already the program's. Copy and paste are not here: the terminal view hears those itself.
+
+enum Command derives Eq
+    NewTab
+    CloseTab
+    NextTab
+    PreviousTab
+
+    // The tab numbered from 0, or the last one.
+    GoTo(n: int)
+    LastTab
+
+    Clear
+    Find
+    FindOlder
+    FindNewer
+    Bigger
+    Smaller
+    UsualSize
+    Quit
+end Command
+
+// What is held with a key.
+struct Held
+    shift: bool
+    ctrl: bool
+    alt: bool
+    cmd: bool
+end Held
+
+private const TAB: u32 = 0x09
+
+// What a key means to the window, named by the character the keyboard's layout says it makes without
+// Shift, on a Mac or not.
+command_of(key: u32, held: Held, mac: bool) -> Option[Command]
+    if key == TAB && held.ctrl && !held.alt && !held.cmd
+        return Some(if held.shift then Command.PreviousTab else Command.NextTab)
+
+    if held.alt then return None
+
+    if mac
+        if !held.cmd || held.ctrl then return None
+    elif held.cmd || !held.ctrl || !held.shift
+        return None
+
+    val c = if key >= u32('A') && key <= u32('Z') then key + 32 else key
+
+    if c >= u32('1') && c <= u32('8') then return Some(Command.GoTo(int(c - u32('1'))))
+
+    // Where Shift is part of the chord itself it cannot also tell two commands apart.
+    val shifted = mac && held.shift
+
+    if c == u32('t') && !shifted then Some(Command.NewTab)
+    elif c == u32('w') && !shifted then Some(Command.CloseTab)
+    elif c == u32('9') then Some(Command.LastTab)
+    elif c == u32('[') && held.shift then Some(Command.PreviousTab)
+    elif c == u32(']') && held.shift then Some(Command.NextTab)
+    elif c == u32('k') && !shifted then Some(Command.Clear)
+    elif c == u32('f') && !shifted then Some(Command.Find)
+    elif c == u32('g') then Some(if shifted then Command.FindNewer else Command.FindOlder)
+    elif c == u32('=') || c == u32('+') then Some(Command.Bigger)
+    elif c == u32('-') then Some(Command.Smaller)
+    elif c == u32('0') then Some(Command.UsualSize)
+    elif c == u32('q') && !shifted then Some(Command.Quit)
+    else None
+end command_of

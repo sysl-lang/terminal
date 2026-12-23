@@ -1,0 +1,63 @@
+module sh.sysl.terminal.keys
+
+private val NONE = Held(false, false, false, false)
+private val CMD = Held(false, false, false, true)
+private val CMD_SHIFT = Held(true, false, false, true)
+private val CTRL = Held(false, true, false, false)
+private val CTRL_SHIFT = Held(true, true, false, false)
+
+private mac(c: char, h: Held) -> Option[Command] = command_of(u32(c), h, true)
+private other(c: char, h: Held) -> Option[Command] = command_of(u32(c), h, false)
+
+@test("Command's keys on a Mac")
+on_a_mac()
+    assert(mac('t', CMD) == Some(Command.NewTab), "t")
+    assert(mac('w', CMD) == Some(Command.CloseTab), "w")
+    assert(mac('1', CMD) == Some(Command.GoTo(0)), "1")
+    assert(mac('8', CMD) == Some(Command.GoTo(7)), "8")
+    assert(mac('9', CMD) == Some(Command.LastTab), "9")
+    assert(mac('[', CMD_SHIFT) == Some(Command.PreviousTab), "[")
+    assert(mac(']', CMD_SHIFT) == Some(Command.NextTab), "]")
+    assert(mac('g', CMD) == Some(Command.FindOlder), "g")
+    assert(mac('g', CMD_SHIFT) == Some(Command.FindNewer), "G")
+    assert(mac('=', CMD) == Some(Command.Bigger), "=")
+    assert(mac('=', CMD_SHIFT) == Some(Command.Bigger), "+")
+    assert(mac('-', CMD) == Some(Command.Smaller), "-")
+    assert(mac('0', CMD) == Some(Command.UsualSize), "0")
+    assert(mac('k', CMD) == Some(Command.Clear), "k")
+    assert(mac('f', CMD) == Some(Command.Find), "f")
+    assert(mac('q', CMD) == Some(Command.Quit), "q")
+end on_a_mac
+
+@test("a program's own keys are left to it")
+left_alone()
+    for c in ['c', 't', 'w', 'k', 'f', '1', '[', 'q', 'z', 'd']
+        assert(mac(c, NONE).is_none(), "plain")
+        assert(mac(c, CTRL).is_none(), "Ctrl on a Mac")
+        assert(mac(c, CTRL_SHIFT).is_none(), "Ctrl-Shift on a Mac")
+        assert(other(c, CTRL).is_none(), "Ctrl elsewhere")
+        assert(mac(c, Held(false, false, true, false)).is_none(), "Option")
+
+    // The view's own.
+    assert(mac('c', CMD).is_none() && mac('v', CMD).is_none(), "copy and paste")
+    assert(other('c', CTRL_SHIFT).is_none() && other('v', CTRL_SHIFT).is_none(), "and elsewhere")
+    assert(mac('[', CMD).is_none(), "Command-[ without Shift")
+end left_alone
+
+@test("Ctrl and Shift together elsewhere")
+elsewhere()
+    assert(other('t', CTRL_SHIFT) == Some(Command.NewTab), "t")
+    assert(other('T', CTRL_SHIFT) == Some(Command.NewTab), "T")
+    assert(other('g', CTRL_SHIFT) == Some(Command.FindOlder), "g")
+    assert(other(']', CTRL_SHIFT) == Some(Command.NextTab), "]")
+    assert(other('t', CMD).is_none(), "the Super key")
+end elsewhere
+
+@test("Ctrl-Tab goes round the tabs everywhere, and Tab alone is the program's")
+ctrl_tab()
+    for on_mac in [true, false]
+        assert(command_of(9, CTRL, on_mac) == Some(Command.NextTab), "forward")
+        assert(command_of(9, CTRL_SHIFT, on_mac) == Some(Command.PreviousTab), "back")
+        assert(command_of(9, NONE, on_mac).is_none(), "Tab")
+        assert(command_of(9, CMD, on_mac).is_none(), "the system's own switcher")
+end ctrl_tab

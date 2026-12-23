@@ -1,0 +1,478 @@
+module sh.sysl.terminal.window
+@requires(posix, libc)
+
+import sh.sysl.terminal.finder.{matches, show_line}
+import sh.sysl.terminal.keys.{Command, Held, command_of}
+import sh.sysl.terminal.safety.{clean_paste, returns_in}
+import sh.sysl.terminal.session.{Ears, Session, Start, login_shell, start}
+import sh.sysl.terminal.settings.{Look, MAX_SIZE, MIN_SIZE, Settings}
+import sh.sysl.ui.{Signal, Theme, dark, invalidate, light, signal}
+import sysl.buf.{Buf, buf}
+import sysl.time.{Duration, monotonic, seconds}
+
+// The window's state and everything that happens to it, with no window in it: what is outside is
+// reached through `Host`, so a test drives this with shells that are real and a screen that is not.
+
+// The id the find field's keys are routed by; the tabs' are numbered from `FIRST_TAB`.
+const FIND: int = 1
+private const FIRST_TAB: int = 100
+
+// How long the edge of the window lights for a bell, and a note stays up, in seconds.
+private const FLASH: real = 0.15
+private const NOTE: real = 6.0
+
+// What the window needs of the system it is on.
+struct Host
+    copy: &Fn(string) -> unit
+    clipboard: &Fn() -> string
+
+    // Opens a link, or says why not.
+    open: &Fn(string) -> Result[unit, string]
+
+    title: &Fn(string) -> unit
+
+    // Gives the keyboard to the view with this id.
+    focus: &Fn(int) -> unit
+
+    // Ends the window's loop.
+    quit: &Fn() -> unit
+
+    system_dark: &Fn() -> bool
+    mac: bool
+end Host
+
+// What is being asked before it is done.
+enum Question
+    CloseTab(id: int)
+    Quit
+    Paste(id: int, text: string)
+end Question
+
+// A tab that was closed and whose program has been told to go.
+private struct Leaving
+    session: &Session
+    until: Duration
+end Leaving
+
+struct Window
+    tabs: Buf[&Session]
+    at: int
+    size: int
+
+    // The real address of the link under the pointer, or "".
+    hover: string
+
+    // Something said once, and what is being asked.
+    note: string
+    asking: Option[Question]
+
+    // The find bar.
+    finding: bool
+    needle: &Signal[string]
+    private searched: string
+    private found: Buf[int]
+    private found_at: int
+
+    private note_left: real
+    private flash_left: real
+
+    private settings: Settings
+    private host: Host
+    private ears: Option[Ears]
+    private next_id: int
+    private told_title: string
+    private leaving: Buf[Leaving]
+
+    // ## Tabs
+
+    /** The tab in front. There is always one until the window ends. */
+    current(self) -> Option[&Session] =
+        if self.at >= 0 && self.at < int(self.tabs.len()) then Some(self.tabs[self.at]) else None
+
+    /** Starts `what` in a new tab after this one, and shows it; or says why it could not. */
+    open_tab(*self, what: Start) -> Result[unit, string]
+        val s = start(self.next_id, what, self.settings, self.ears.unwrap())?
+        val i = if self.tabs.len() == 0 then 0 else self.at + 1
+
+        self.next_id += 1
+        self.tabs.insert(usize(i), s)
+        self.go(i)
+        Ok(())
+    end open_tab
+
+    /** Shows tab `i`, if there is one. */
+    go(*self, i: int)
+        if i < 0 || i >= int(self.tabs.len()) then return
+
+        self.at = i
+        self.hover = ""
+        self.tabs[i].rung = false
+        self.close_find()
+        invalidate()
+    end go
+
+    private go_round(*self, by: int)
+        val n = int(self.tabs.len())
+
+        if n > 0 then self.go((self.at + by + n) % n)
+
+    /** Closes tab `i`, asking first if that would end something. */
+    ask_to_close(*self, i: int)
+        if i < 0 || i >= int(self.tabs.len()) then return
+
+        val s = self.tabs[i]
+
+        if s.busy() then self.ask(Question.CloseTab(s.id())) else self.close_tab(i)
+    end ask_to_close
+
+    /** Ends the window, asking first if that would end something. */
+    ask_to_quit(*self)
+        for s in self.tabs
+            if s.busy()
+                self.ask(Question.Quit)
+                return
+
+        self.quit()
+    end ask_to_quit
+
+    private close_tab(*self, i: int)
+        val s = self.tabs.remove(usize(i))
+
+        if !s.over
+            s.hang_up()
+            self.leaving.push(Leaving(s, monotonic() + seconds(3)))
+
+        if self.tabs.len() == 0
+            self.quit()
+            return
+
+        // The tab that was in front stays in front, and closing that one shows its neighbour.
+        self.go(if i < self.at || self.at == int(self.tabs.len()) then self.at - 1 else self.at)
+    end close_tab
+
+    private quit(*self)
+        for s in self.tabs
+            if !s.over then s.hang_up()
+
+        (self.host.quit)()
+    end quit
+
+    private index_of(self, id: int) -> Option[int]
+        for i in 0..<int(self.tabs.len())
+            if self.tabs[i].id() == id then return Some(i)
+
+        None
+    end index_of
+
+    // ## Asking
+
+    private ask(*self, q: Question)
+        self.asking = Some(q)
+        invalidate()
+
+    /** What is being asked, in words, and the word for yes. */
+    question(self) -> Option[(string, string)] =
+        self.asking match
+            None -> None
+            Some(Question.CloseTab(id)) -> self.index_of(id) match
+                Some(i) -> Some((s"${short(self.tabs[i].title(), 40)} is still running. Close this tab and end it?",
+                                 "Close"))
+                None -> None
+            Some(Question.Quit) -> Some(("Programs are still running. Quit and end them?", "Quit"))
+            Some(Question.Paste(_, text)) ->
+                val n = returns_in(text)
+
+                Some((s"Paste ${n} line end${if n == 1 then "" else "s"}? Each is a Return, and the program takes " +
+                      "it as typed.", "Paste"))
+    end question
+
+    /** Answers what is being asked. */
+    answer(*self, yes: bool)
+        val q = self.asking
+
+        self.asking = None
+        invalidate()
+
+        if !yes then return
+
+        q match
+            Some(Question.CloseTab(id)) -> self.index_of(id) match
+                Some(i) -> self.close_tab(i)
+                None -> ()
+            Some(Question.Quit) -> self.quit()
+            Some(Question.Paste(id, text)) -> self.index_of(id) match
+                Some(i) -> self.tabs[i].view.paste(text)
+                None -> ()
+            None -> ()
+    end answer
+
+    // ## What the view asks for
+
+    private paste(*self)
+        val s = self.current() match
+            Some(s) -> s
+            None -> return
+        val text = clean_paste((self.host.clipboard)())
+
+        if s.over || text == "" then return
+
+        // **A program that asked for its pastes to be bracketed knows this one from typing**, and any
+        // other would run each line as it came.
+        if returns_in(text) > 0 && !s.view.term.modes.bracketed_paste
+            self.ask(Question.Paste(s.id(), text))
+        else
+            s.view.paste(text)
+    end paste
+
+    private hovered(*self, uri: string)
+        self.hover = uri
+        invalidate()
+
+    private open_link(*self, uri: string) =
+        (self.host.open)(uri) match
+            Ok(_) -> ()
+            Err(why) -> self.say(why)
+
+    /** Says something for a few seconds at the bottom of the window. */
+    say(*self, what: string)
+        self.note = what
+        self.note_left = NOTE
+        invalidate()
+
+    // ## Finding
+
+    /** Which of how many the find bar is on, counted from the newest: (0, 0) when there are none. */
+    found_of(self) -> (int, int)
+        val n = int(self.found.len())
+
+        if n == 0 then (0, 0) else (n - self.found_at, n)
+    end found_of
+
+    private open_find(*self)
+        self.finding = true
+        self.searched = ""
+        (self.host.focus)(FIND)
+        invalidate()
+
+    /** Puts the find bar away and gives the keyboard back to the program. */
+    close_find(*self)
+        self.finding = false
+        self.current() match
+            Some(s) -> (self.host.focus)(s.id())
+            None -> ()
+
+        invalidate()
+    end close_find
+
+    // Looks again for what is in the field, and goes to the newest.
+    private search(*self)
+        self.searched = self.needle.read()
+        self.current() match
+            Some(s) ->
+                self.found = matches(s.view.term, self.searched)
+                self.found_at = int(self.found.len()) - 1
+                self.show_found(s)
+            None -> ()
+
+        invalidate()
+    end search
+
+    /** Goes to the next match towards the oldest, or the newest, and round from the end. */
+    find_next(*self, older: bool)
+        if !self.finding
+            self.open_find()
+            return
+
+        self.current() match
+            Some(s) ->
+                // The program may have written more since.
+                self.found = matches(s.view.term, self.searched)
+
+                val n = int(self.found.len())
+
+                if n > 0
+                    val i = if self.found_at >= n || self.found_at < 0 then n - 1 else self.found_at
+
+                    self.found_at = (i + (if older then n - 1 else 1)) % n
+
+                self.show_found(s)
+            None -> ()
+
+        invalidate()
+    end find_next
+
+    private show_found(self, s: &Session) =
+        if self.found_at >= 0 && self.found_at < int(self.found.len())
+            show_line(s.view.term, self.found[self.found_at])
+
+    // ## Keys
+
+    /** A key pressed, before any view hears of it: `key` is the character the layout says it makes
+     * without Shift. True when it was the window's.
+     */
+    key_down(*self, key: u32, held: Held) -> bool
+        // **While something is asked, no key reaches the program**: Return is yes, Escape is no.
+        if self.asking.is_some()
+            if key == 0x0D then self.answer(true) elif key == 0x1B then self.answer(false)
+
+            return true
+
+        command_of(key, held, self.host.mac) match
+            Some(c) ->
+                self.command(c)
+                return true
+            None -> ()
+
+        self.current() match
+            Some(s) ->
+                // A program that failed is read, and Return puts it away.
+                if s.over && key == 0x0D && !self.finding
+                    self.close_tab(self.at)
+                    return true
+            None -> ()
+
+        false
+    end key_down
+
+    /** Text typed. True when no view may have it. */
+    text_typed(self) -> bool = self.asking.is_some()
+
+    command(*self, c: Command)
+        c match
+            NewTab -> self.new_shell()
+            CloseTab -> self.ask_to_close(self.at)
+            NextTab -> self.go_round(1)
+            PreviousTab -> self.go_round(-1)
+            GoTo(n) -> self.go(n)
+            LastTab -> self.go(int(self.tabs.len()) - 1)
+            Clear -> self.clear()
+            Find -> self.open_find()
+            FindOlder -> self.find_next(true)
+            FindNewer -> self.find_next(false)
+            Bigger -> self.resize_text(self.size + 1)
+            Smaller -> self.resize_text(self.size - 1)
+            UsualSize -> self.resize_text(self.settings.size)
+            Quit -> self.ask_to_quit()
+    end command
+
+    private new_shell(*self) =
+        self.open_tab(login_shell()) match
+            Ok(_) -> ()
+            Err(why) -> self.say(why)
+
+    private clear(*self)
+        self.current() match
+            Some(s) ->
+                s.view.to_bottom()
+                s.view.term.scrollback.clear()
+                self.searched = ""
+            None -> ()
+
+        invalidate()
+    end clear
+
+    private resize_text(*self, size: int)
+        self.size = if size < MIN_SIZE then MIN_SIZE elif size > MAX_SIZE then MAX_SIZE else size
+        invalidate()
+
+    // ## A frame's work
+
+    /** Everything that is not an answer to a key or a click: what the programs wrote, and what has
+     * been up long enough. `dt` is the seconds since the last call.
+     */
+    tick(*self, dt: real)
+        var i = 0
+
+        while i < int(self.tabs.len())
+            val s = self.tabs[i]
+
+            // **Only a change asks for the window to be drawn again.**
+            if s.tick() then invalidate()
+
+            if s.rung
+                self.flash_left = if i == self.at then FLASH else self.flash_left
+                s.rung = i != self.at
+                invalidate()
+
+            // One that ended as it should takes its tab with it; one that did not stays to say so.
+            if s.over && s.fault == ""
+                self.close_tab(i)
+
+                // The window is ending, and there is nothing left to go round.
+                if self.tabs.len() == 0 then return
+            else
+                i += 1
+        end while
+
+        if self.asking.is_some() && self.question().is_none() then self.answer(false)
+        if self.finding && self.needle.read() != self.searched then self.search()
+
+        self.fade(dt)
+        self.see_off()
+
+        val title = self.current().map(s -> s.title()).unwrap_or("")
+
+        if title != self.told_title
+            self.told_title = title
+            (self.host.title)(title)
+    end tick
+
+    private fade(*self, dt: real)
+        if self.flash_left > 0.0
+            self.flash_left -= dt
+
+            if self.flash_left <= 0.0 then invalidate()
+
+        if self.note_left > 0.0
+            self.note_left -= dt
+
+            if self.note_left <= 0.0
+                self.note = ""
+                invalidate()
+    end fade
+
+    // Lets go of the programs that have ended since their tab was closed. **Letting go of one that has
+    // not makes it end**, so one that ignores its terminal's going is given a few seconds first.
+    private see_off(*self)
+        var i = 0usize
+        val now = monotonic()
+
+        while i < self.leaving.len()
+            if self.leaving[i].session.gone() || now > self.leaving[i].until then self.leaving.remove(i)
+            else i += 1
+    end see_off
+
+    /** Whether the bell has just rung in front. */
+    flashing(self) -> bool = self.flash_left > 0.0
+
+    /** The colours the window is drawn in. */
+    theme(self) -> Theme =
+        self.settings.look match
+            Look.Dark -> dark()
+            Look.Light -> light()
+            Look.System -> if (self.host.system_dark)() then dark() else light()
+end Window
+
+// A window with no tab in it yet.
+window(settings: Settings, host: Host) -> &Window
+    val w: &Window = Window(buf(), -1, settings.size, "", "", None, false, signal(""), "", buf(), -1, 0.0, 0.0,
+                            settings, host, None, FIRST_TAB, "", buf())
+
+    w.ears = Some(Ears(uri -> w.open_link(uri), uri -> w.hovered(uri), host.copy, () -> w.paste()))
+    w
+end window
+
+// `s`, or as much of it as `n` characters hold with an ellipsis at the end.
+short(s: string, n: int) -> string
+    var seen = 0
+
+    // How much of it the first `n - 1` characters are.
+    var kept = 0usize
+
+    for ch in s.chars
+        seen += 1
+
+        if seen < n then kept += s"${ch}".len
+
+    if seen <= n then s else s"${s[0..<kept]}…"
+end short

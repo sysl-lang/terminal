@@ -1,0 +1,35 @@
+// A terminal in a window: tabs, clickable links, and a shell in each.
+//
+//     sysl build .
+//     ./terminal
+//     ./terminal ~/dev
+//     ./terminal -e top -o cpu
+
+package {
+  name    = "terminal"
+  version = "0.0.1"
+
+  // `vterm`'s floor: the first release whose library opens a pseudo-terminal.
+  sysl = "0.23.0"
+}
+
+optimization = "2"
+
+// **`posix`** because a shell is a process on a pseudo-terminal and SDL opens a window; **`os` and
+// `heap`** for the settings file and the scrollback.
+requires {
+  os    = true
+  posix = true
+  heap  = true
+}
+
+// `vterm` is the terminal itself, `syslui-terminal` the view that draws it, `syslui` the tabs and bars
+// around it, and `syslui-sdl` the window. `sdl3` is named for the clipboard and the keys, and `plutovg`
+// for asking a font whether it is monospaced.
+dependencies {
+  plutovg         { git = "github.com/sysl-lang/plutovg",         version = "0.2.9" }
+  syslui          { git = "github.com/sysl-lang/syslui",          version = "0.2.12" }
+  syslui-sdl      { git = "github.com/sysl-lang/syslui-sdl",      version = "0.2.42" }
+  syslui-terminal { git = "github.com/sysl-lang/syslui-terminal", version = "0.1.0" }
+  vterm           { git = "github.com/sysl-lang/vterm",           version = "0.1.1" }
+}

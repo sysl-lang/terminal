@@ -1,0 +1,113 @@
+module sh.sysl.terminal.window
+@requires(posix, libc)
+
+import sh.sysl.terminal.keys.Command
+import sh.sysl.ui.{Canvas, Rect, Role, Size, Variant, View, button, column, row, spacer, text, text_field}
+import sysl.buf.{Buf, buf}
+
+// How the window looks: the tabs when there are several, the terminal, and a bar under it while
+// something is being looked for or asked.
+
+// The most of a title a tab shows, in characters.
+private const TAB_TITLE: int = 24
+
+screen(w: &Window) -> &View
+    val parts: Buf[&View] = buf()
+
+    if w.tabs.len() > 1 then parts.push(tab_strip(w))
+
+    w.current() match
+        Some(s) -> parts.push(Stage(s.view.font_size(real(w.size)), w))
+        None -> ()
+
+    if w.finding then parts.push(find_bar(w))
+
+    w.question() match
+        Some((words, yes)) -> parts.push(bar([text(words), spacer(),
+                                              button("Cancel", () -> w.answer(false), Role.Secondary, Variant.Soft),
+                                              button(yes, () -> w.answer(true))]))
+        None -> w.current() match
+            Some(s) -> if s.over then parts.push(bar([text(s.fault), spacer(),
+                                                      button("Close", () -> w.ask_to_close(w.at))]))
+            None -> ()
+
+    val look = w.theme()
+
+    column(parts.view(), 0).restyle(t -> look)
+end screen
+
+private bar(parts: []const &View) -> &View = row(parts, 8).padding(6).panel(0)
+
+private tab_strip(w: &Window) -> &View
+    val parts: Buf[&View] = buf()
+
+    for i in 0..<int(w.tabs.len())
+        val s = w.tabs[i]
+        val front = i == w.at
+
+        // A dot is a bell that rang while the tab was behind another.
+        val name = if s.rung then s"• ${short(s.title(), TAB_TITLE)}" else short(s.title(), TAB_TITLE)
+
+        parts.push(button(name, () -> w.go(i), if front then Role.Primary else Role.Secondary,
+                          if front then Variant.Filled else Variant.Soft))
+        parts.push(button("×", () -> w.ask_to_close(i), Role.Secondary, Variant.Soft))
+
+    parts.push(spacer())
+    row(parts.view(), 4).padding(4).panel(0)
+end tab_strip
+
+private find_bar(w: &Window) -> &View
+    val (n, of) = w.found_of()
+    val count = if w.needle.read() == "" then "" elif of == 0 then "none" else s"${n} of ${of}"
+
+    bar([text("Find"), text_field(w.needle, FIND, 260, "", on_enter = () -> w.command(Command.FindOlder),
+                                  on_escape = () -> w.close_find()),
+         text(count), spacer(),
+         button("Older", () -> w.command(Command.FindOlder), Role.Secondary, Variant.Soft),
+         button("Newer", () -> w.command(Command.FindNewer), Role.Secondary, Variant.Soft),
+         button("Done", () -> w.close_find())])
+end find_bar
+
+// The terminal, with what is said over it: where the link under the pointer goes, a note, a bell.
+//
+// **They are drawn on the terminal and not beside it**, because room taken from it would tell the
+// program its window had changed size each time the pointer crossed a link. They are drawn in place
+// rather than raised, because what is raised hides the pointer from what it covers, and a link at the
+// bottom would then be under the pointer and not, by turns.
+private struct Stage
+    terminal: &View
+    w: &Window
+end Stage
+
+private const STRIP_PAD: int = 5
+private const EDGE: int = 3
+
+impl View for Stage
+    measure(&self, c: *Canvas, avail: Size) -> Size = avail
+
+    override weight(&self) -> int = 1
+
+    paint(&self, c: *Canvas, r: Rect)
+        self.terminal.paint(c, r)
+
+        if self.w.flashing() then c.stroke(r, c.theme().warning, EDGE, 0, 0)
+
+        // **The address wins**: it is what the person is looking at, and a note can wait.
+        val words = if self.w.hover != "" then self.w.hover else self.w.note
+
+        if words == "" then return
+
+        val m = c.text_size(words)
+        val h = m.h + 2 * STRIP_PAD
+        val want = m.w + 2 * STRIP_PAD
+        val width = if want > r.w then r.w else want
+        val bottom = Rect(r.x, r.y + r.h - h, width, h)
+
+        // Out of the way of the pointer, which may be on the link the address is of.
+        val at = if c.hovered(bottom) then Rect(r.x, r.y, width, h) else bottom
+
+        c.fill(at, c.theme().panel, 0)
+        c.stroke(at, c.theme().edge, 1, 0, 0)
+        c.text(Rect(at.x + STRIP_PAD, at.y + STRIP_PAD, at.w - 2 * STRIP_PAD, m.h), words)
+    end paint
+end View

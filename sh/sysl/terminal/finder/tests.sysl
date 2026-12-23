@@ -1,0 +1,55 @@
+module sh.sysl.terminal.finder
+
+import sh.sysl.vterm.{Terminal, terminal}
+
+private with(text: string, rows: int = 4, cols: int = 10) -> &Terminal
+    val t: &Terminal = terminal(rows, cols)
+
+    t.feed_str(text)
+    t
+end with
+
+@test("every place is found, oldest first, in the scrollback and on the screen")
+all_of_them()
+    val t = with("one\r\ntwo\r\none one\r\nx\r\ny\r\nONE\r\nz")
+
+    assert_slice_eq(matches(t, "one").view(), [0, 2, 2, 5])
+    assert_slice_eq(matches(t, "ONE").view(), [5])
+    assert_eq(matches(t, "absent").len(), 0usize)
+    assert_eq(matches(t, "").len(), 0usize)
+end all_of_them
+
+@test("text the terminal wrapped is found across the break, on the line it begins")
+wrapped()
+    val t = with("abcdefghijklmnopqrstuvwxyz\r\nabc")
+
+    assert_slice_eq(matches(t, "jkl").view(), [0])
+    assert_slice_eq(matches(t, "klm").view(), [1])
+    assert_slice_eq(matches(t, "xyz").view(), [2])
+    assert_eq(matches(t, "zabc").len(), 0usize)
+end wrapped
+
+@test("the alternate screen is searched by itself")
+alternate()
+    val t = with("needle\r\n1\r\n2\r\n3\r\n4\r\n5")
+
+    t.feed_str("\x1b[?1049h\x1b[Hneedle")
+    assert_slice_eq(matches(t, "needle").view(), [t.scrollback_len()])
+end alternate
+
+@test("a line is shown in the middle, or as near as the ends allow")
+shown()
+    val t = with("")
+
+    for i in 0..<40
+        t.feed_str(s"line ${i}\r\n")
+
+    show_line(t, 20)
+    assert_eq(t.view_line(2), 20)
+
+    show_line(t, 0)
+    assert_eq(t.view_line(0), 0)
+
+    show_line(t, t.line_count() - 1)
+    assert_eq(t.view_offset, 0)
+end shown

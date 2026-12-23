@@ -1,0 +1,31 @@
+module sh.sysl.terminal.options
+
+@test("nothing is a shell at home")
+nothing()
+    val o = parse_options([]).unwrap()
+
+    assert(o.dir == "" && o.program == "" && o.args.len() == 0 && !o.help, "all empty")
+end nothing
+
+@test("a directory is where the shell starts")
+directory()
+    assert_eq(parse_options(["/tmp"]).unwrap().dir, "/tmp")
+    assert(parse_options(["/tmp", "/etc"]).is_err(), "two")
+end directory
+
+@test("everything after -e is the program's, options and all")
+program()
+    val o = parse_options(["/tmp", "-e", "top", "-o", "cpu", "-e", "a b; c"]).unwrap()
+
+    assert_eq(o.dir, "/tmp")
+    assert_eq(o.program, "top")
+    assert_slice_eq(o.args.view(), ["-o", "cpu", "-e", "a b; c"])
+end program
+
+@test("-e with nothing after it, and an option there is not, are errors that say the usage")
+errors()
+    assert(parse_options(["-e"]).unwrap_err().contains(USAGE), "-e")
+    assert(parse_options(["-e", ""]).is_err(), "an empty name")
+    assert(parse_options(["-x"]).unwrap_err().contains("'-x'"), "-x")
+    assert(parse_options(["--help"]).unwrap().help, "--help")
+end errors

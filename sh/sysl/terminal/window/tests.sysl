@@ -1,0 +1,481 @@
+module sh.sysl.terminal.window
+@requires(posix, libc)
+
+import sh.sysl.terminal.keys.{Command, Held}
+import sh.sysl.terminal.session.Start
+import sh.sysl.terminal.settings.{Settings, default_settings}
+import sh.sysl.ui.{Key, Rect, Recorder, press, recorder, render, typed}
+import sysl.buf.{Buf, buf}
+import sysl.time.{millis, monotonic, seconds, sleep}
+
+// The window driven without one: real shells, a recorder for the screen, and a host that writes down
+// what it was asked.
+
+private struct World
+    w: &Window
+    c: Recorder
+    told: &Told
+end World
+
+private struct Told
+    copied: Buf[string]
+    opened: Buf[string]
+    focused: Buf[int]
+    title: string
+    clipboard: string
+    quits: int
+    dark: bool
+end Told
+
+private val PLAIN = Held(false, false, false, false)
+private val CMD = Held(false, false, false, true)
+
+private world(settings: Settings = default_settings()) -> &World
+    val t: &Told = Told(buf(), buf(), buf(), "", "", 0, true)
+    val opened: &Fn(string) -> Result[unit, string] = uri ->
+        t.opened.push(uri)
+        Ok(())
+    val host = Host(s -> t.copied.push(s), () -> t.clipboard, opened, s -> t.title = s, id -> t.focused.push(id), () -> t.quits += 1, () -> t.dark, true)
+
+    World(window(settings, host), recorder(), t)
+end world
+
+private add(o: &World, script: string, shell: bool = false)
+    val args: Buf[string] = buf()
+
+    args.push("-c")
+    args.push(script)
+    o.w.open_tab(Start("/bin/sh", args, "/", shell)).unwrap()
+end add
+
+// A frame: what the loop does, in its order.
+private frame(o: &World, dt: real = 0.016)
+    o.w.tick(dt)
+
+    if o.told.focused.len() > 0 then o.c.take_focus(o.told.focused[o.told.focused.len() - 1])
+
+    o.c.ops.clear()
+    o.c.taps.reset()
+
+    if o.w.tabs.len() > 0 then render(screen(o.w), &o.c, Rect(0, 0, 800, 480))
+end frame
+
+private until(o: &World, f: &Fn() -> bool) -> bool
+    val deadline = monotonic() + seconds(10)
+
+    while monotonic() < deadline
+        frame(o)
+
+        if f() then return true
+
+        sleep(millis(5))
+
+    false
+end until
+
+private shows(o: &World, want: string) -> bool
+    val t = o.w.current().unwrap().view.term
+
+    for i in 0..<t.rows
+        if t.text(i).contains(want) then return true
+
+    false
+end shows
+
+private drew(o: &World, want: string) -> bool
+    for line in o.c.ops
+        if line.contains(want) then return true
+
+    false
+end drew
+
+@test("the tab strip is there only when there are tabs to choose between")
+strip()
+    val o = world()
+
+    add(o, "sleep 30")
+    frame(o)
+    assert(!drew(o, "×"), "one tab")
+
+    add(o, "sleep 30")
+    frame(o)
+    assert(drew(o, "×"), "two")
+end strip
+
+@test("a new tab opens after the one in front, and tabs are gone to by number and round the ends")
+going_about()
+    val o = world()
+
+    for _ in 0..<3
+        add(o, "sleep 30")
+
+    val ids = [o.w.tabs[0].id(), o.w.tabs[1].id(), o.w.tabs[2].id()]
+
+    assert_eq(o.w.at, 2)
+    o.w.command(Command.NextTab)
+    assert_eq(o.w.at, 0)
+    o.w.command(Command.PreviousTab)
+    assert_eq(o.w.at, 2)
+    o.w.command(Command.GoTo(1))
+    assert_eq(o.w.at, 1)
+    o.w.command(Command.GoTo(7))
+    assert_eq(o.w.at, 1)
+    o.w.command(Command.LastTab)
+    assert_eq(o.w.at, 2)
+
+    o.w.go(0)
+    add(o, "sleep 30")
+    assert_eq(o.w.at, 1)
+    assert_eq(o.w.tabs[0].id(), ids[0])
+    assert_eq(o.w.tabs[2].id(), ids[1])
+
+    // The keyboard goes with the tab.
+    assert_eq(o.told.focused[o.told.focused.len() - 1], o.w.tabs[1].id())
+end going_about
+
+@test("closing a tab with something running asks, and either answer is taken")
+closing()
+    val o = world()
+
+    add(o, "sleep 30")
+    add(o, "sleep 30")
+    o.w.go(0)
+    o.w.key_down(u32('w'), CMD)
+    assert(o.w.question().is_some(), "asked")
+    frame(o)
+    assert(drew(o, "still running"), "and shown")
+
+    // No key reaches the program meanwhile.
+    assert(o.w.key_down(u32('x'), PLAIN) && o.w.text_typed(), "swallowed")
+    assert(o.w.key_down(0x1B, PLAIN), "Escape")
+    assert(o.w.question().is_none() && o.w.tabs.len() == 2, "kept")
+    assert(!o.w.text_typed(), "typing again")
+
+    o.w.key_down(u32('w'), CMD)
+    o.w.key_down(0x0D, PLAIN)
+    assert_eq(o.w.tabs.len(), 1usize)
+    assert_eq(o.told.quits, 0)
+end closing
+
+@test("closing a tab behind leaves the one in front in front")
+closing_behind()
+    val o = world()
+
+    for _ in 0..<3
+        add(o, "sleep 30")
+
+    val front = o.w.tabs[2].id()
+
+    o.w.ask_to_close(0)
+    o.w.answer(true)
+    assert_eq(o.w.current().unwrap().id(), front)
+
+    // And closing the last of the row shows the one before it.
+    o.w.ask_to_close(1)
+    o.w.answer(true)
+    assert_eq(o.w.at, 0)
+end closing_behind
+
+@test("a shell that ends takes its tab, the last one the window, and a shell at rest closes unasked")
+ending_well()
+    val o = world()
+
+    add(o, "sleep 30")
+    add(o, "exit 0")
+    assert(until(o, () -> o.w.tabs.len() == 1), "the tab went")
+    assert_eq(o.told.quits, 0)
+
+    val rest = world()
+    val none: Buf[string] = buf()
+
+    rest.w.open_tab(Start("/bin/sh", none, "/", true)).unwrap()
+    rest.w.ask_to_close(0)
+    assert(rest.w.question().is_none(), "nothing to ask")
+    assert_eq(rest.told.quits, 1)
+end ending_well
+
+@test("a shell that fails leaves its tab up to say so, and Return puts it away")
+ending_badly()
+    val o = world()
+
+    add(o, "echo last words; exit 4")
+    assert(until(o, () -> o.w.current().unwrap().over), "over")
+    frame(o)
+    assert(drew(o, "sh ended with exit code 4"), "said")
+    assert(shows(o, "last words"), "and still shown")
+    assert(!o.w.key_down(u32('x'), PLAIN), "another key does nothing")
+    assert(o.w.key_down(0x0D, PLAIN), "Return")
+    assert_eq(o.told.quits, 1)
+end ending_badly
+
+@test("quitting asks once while anything runs")
+quitting()
+    val o = world()
+
+    add(o, "sleep 30")
+    o.w.ask_to_quit()
+    assert_eq(o.told.quits, 0)
+    o.w.answer(false)
+    assert_eq(o.told.quits, 0)
+    o.w.ask_to_quit()
+    o.w.answer(true)
+    assert_eq(o.told.quits, 1)
+end quitting
+
+@test("a question about a tab that has gone goes too")
+stale_question()
+    val o = world()
+
+    add(o, "sleep 30")
+    add(o, "sleep 0.2")
+    o.w.ask_to_close(1)
+    assert(o.w.question().is_some(), "asked")
+    assert(until(o, () -> o.w.tabs.len() == 1), "it ended by itself")
+    frame(o)
+    assert(!o.w.text_typed(), "nothing left to answer")
+end stale_question
+
+@test("the window's title is the front tab's")
+titles()
+    val o = world()
+
+    add(o, "printf '\\033]2;first\\007'; sleep 30")
+    assert(until(o, () -> o.told.title == "first"), o.told.title)
+    add(o, "sleep 30")
+    frame(o)
+    assert_eq(o.told.title, "sh")
+    o.w.go(0)
+    frame(o)
+    assert_eq(o.told.title, "first")
+end titles
+
+@test("a bell lights the window for a moment, and marks a tab behind until it is looked at")
+bells()
+    val o = world()
+
+    add(o, "sleep 0.3; printf '\\007'; sleep 30")
+    assert(until(o, () -> o.w.flashing()), "lit")
+    frame(o, 0.2)
+    assert(!o.w.flashing(), "out")
+
+    val b = world()
+
+    add(b, "sleep 0.3; printf '\\007'; sleep 30")
+    add(b, "sleep 30")
+    assert(until(b, () -> b.w.tabs[0].rung), "marked")
+    assert(!b.w.flashing(), "the front is not lit")
+    frame(b)
+    assert(drew(b, "• "), "shown")
+    b.w.go(0)
+    assert(!b.w.tabs[0].rung, "looked at")
+end bells
+
+private keyed(o: &World, text: string)
+    o.c.key(typed(text))
+    o.c.key(press(Key.Enter))
+    frame(o)
+end keyed
+
+// The line editor of a shell asks for bracketed pastes, so what stands for a program that does not is
+// `cat`, and what stands for one that does is `cat` after asking.
+
+@test("one line is pasted at once; several into a program that would run them are asked about")
+pasting()
+    val o = world()
+
+    add(o, "echo ready; cat")
+    assert(until(o, () -> shows(o, "ready")), "ready")
+
+    o.told.clipboard = "one\x1b[31m word"
+    o.c.key(press(Key.Typed("v"), cmd = true))
+    frame(o)
+    assert(o.w.question().is_none(), "not asked")
+    assert(until(o, () -> shows(o, "one[31m word")), "pasted, without its Escape")
+
+    o.told.clipboard = "two\nthree\n"
+    o.c.key(press(Key.Typed("v"), cmd = true))
+    frame(o)
+    assert(o.w.question().unwrap().0.contains("2 line ends"), "asked")
+    o.w.answer(false)
+    keyed(o, "")
+    assert(!shows(o, "two"), "refused")
+
+    o.c.key(press(Key.Typed("v"), cmd = true))
+    frame(o)
+    o.w.answer(true)
+    assert(until(o, () -> shows(o, "three")), "allowed")
+end pasting
+
+@test("a program that asked for bracketed pastes is given several lines unasked")
+bracketed()
+    val o = world()
+
+    add(o, "printf '\\033[?2004hready'; cat")
+    assert(until(o, () -> shows(o, "ready")), "ready")
+    o.told.clipboard = "two\nthree\n"
+    o.c.key(press(Key.Typed("v"), cmd = true))
+    frame(o)
+    assert(o.w.question().is_none(), "not asked")
+    assert(until(o, () -> shows(o, "three")), "pasted")
+end bracketed
+
+@test("a link is shown by its real address, opened by a click, and by nothing else")
+links()
+    val o = world()
+
+    add(o, "printf '\\033]8;;https://real.example/x\\033\\\\https://bank.example\\033]8;;\\033\\\\'; sleep 30")
+    assert(until(o, () -> shows(o, "bank.example")), "written")
+    assert_eq(o.told.opened.len(), 0usize)
+
+    o.c.point(20, 8)
+    frame(o)
+    frame(o)
+    assert_eq(o.w.hover, "https://real.example/x")
+    assert(drew(o, "https://real.example/x"), "the address is on screen")
+    assert_eq(o.told.opened.len(), 0usize)
+
+    o.c.point(20, 8, true)
+    frame(o)
+    o.c.point(20, 8, false)
+    frame(o)
+    assert_slice_eq(o.told.opened.view(), ["https://real.example/x"])
+
+    o.c.point(20, 300)
+    frame(o)
+    assert_eq(o.w.hover, "")
+end links
+
+@test("a hostile file opens nothing, copies nothing, pastes nothing and types nothing")
+hostile()
+    val o = world()
+
+    // A link to a program, a write to the clipboard and a question about it, a title full of controls,
+    // questions whose answers would be typed back, a program to run, a window to move, a paste's end.
+    add(o, "stty -echo; printf '" +
+           "\\033]8;;file:///Applications/Calculator.app\\033\\\\https-not\\033]8;;\\033\\\\" +
+           "\\033]52;c;cm0gLXJmIH4K\\007\\033]52;c;?\\007\\033]0;rm -rf ~\\n\\007\\033[21t\\033[20t" +
+           "\\033P$q\\\"p\\033\\\\\\033]4;1;?\\007\\033]10;?\\007\\033]1337;File=inline=1:AAAA\\007" +
+           "\\033]777;notify;a;b\\007\\033[201~\\033_G\\033\\\\done'; cat -v")
+    o.told.clipboard = "secret"
+    assert(until(o, () -> shows(o, "done")), "written")
+
+    // Its answers, if any, would come back through `cat`.
+    for _ in 0..<20
+        frame(o)
+        sleep(millis(5))
+
+    for y in 0..<20
+        o.c.point(20, y * 16 + 8, true)
+        frame(o)
+        o.c.point(20, y * 16 + 8, false)
+        frame(o)
+
+    assert_eq(o.told.opened.len(), 0usize)
+    assert_eq(o.told.copied.len(), 0usize)
+    assert(!shows(o, "secret") && !shows(o, "rm -rf"), "nothing typed")
+    assert(o.w.question().is_none() && o.told.quits == 0, "nothing asked")
+end hostile
+
+@test("find goes from the newest to the oldest and round, and Escape gives the keyboard back")
+finding()
+    val o = world()
+
+    add(o, "for i in 1 2 3; do echo match $i; seq 1 60; done; echo end; sleep 30")
+    assert(until(o, () -> shows(o, "end")), "written")
+    o.w.key_down(u32('f'), CMD)
+    frame(o)
+    assert_eq(o.told.focused[o.told.focused.len() - 1], FIND)
+
+    // Typed into the field, which the window hears of on the next frame.
+    o.c.key(typed("match"))
+    frame(o)
+    frame(o)
+    assert(o.w.found_of() == (1, 3), "the newest of three")
+    assert(shows(o, "end"), "the screen itself has not moved")
+    assert(o.w.current().unwrap().view.term.view_offset > 0, "but the view has")
+
+    o.w.command(Command.FindOlder)
+    assert(o.w.found_of() == (2, 3), "older")
+    o.w.command(Command.FindNewer)
+    o.w.command(Command.FindNewer)
+    assert(o.w.found_of() == (3, 3), "round to the oldest")
+
+    o.c.key(press(Key.Escape))
+    frame(o)
+    assert(!o.w.finding, "put away")
+    assert_eq(o.told.focused[o.told.focused.len() - 1], o.w.current().unwrap().id())
+end finding
+
+@test("clearing empties the scrollback and leaves the screen")
+clearing()
+    val o = world()
+
+    add(o, "seq 1 200; echo end; sleep 30")
+    assert(until(o, () -> shows(o, "end")), "written")
+
+    val t = o.w.current().unwrap().view.term
+
+    t.scroll_view(20)
+    o.w.command(Command.Clear)
+    frame(o)
+    assert_eq(t.scrollback_len(), 0)
+    assert_eq(t.view_offset, 0)
+    assert(shows(o, "end"), "the screen")
+end clearing
+
+@test("the text grows and shrinks within its limits, and the program is told")
+text_size()
+    val o = world()
+
+    add(o, "echo up; sleep 30")
+    assert(until(o, () -> shows(o, "up")), "up")
+
+    val t = o.w.current().unwrap().view.term
+    val usual = t.cols
+
+    o.w.command(Command.Bigger)
+    assert_eq(o.w.size, 14)
+
+    for _ in 0..<10
+        o.w.command(Command.Bigger)
+
+    frame(o)
+    assert(t.cols < usual, "fewer columns")
+
+    for _ in 0..<100
+        o.w.command(Command.Smaller)
+
+    assert_eq(o.w.size, 6)
+
+    for _ in 0..<100
+        o.w.command(Command.Bigger)
+
+    assert_eq(o.w.size, 72)
+    o.w.command(Command.UsualSize)
+    frame(o)
+    assert_eq(t.cols, usual)
+end text_size
+
+@test("a tab whose program is quiet asks for nothing to be drawn")
+idle()
+    val o = world()
+
+    add(o, "echo up; sleep 30")
+    assert(until(o, () -> shows(o, "up")), "up")
+    frame(o)
+
+    val before = sh.sysl.ui.writes()
+
+    for _ in 0..<50
+        o.w.tick(0.016)
+
+    assert_eq(sh.sysl.ui.writes(), before)
+end idle
+
+@test("a title is shortened by whole characters")
+shortening()
+    assert_eq(short("abc", 3), "abc")
+    assert_eq(short("abcd", 3), "ab…")
+    assert_eq(short("éèêë", 3), "éè…")
+    assert_eq(short("", 3), "")
+end shortening

@@ -1,0 +1,128 @@
+module sh.sysl.terminal.settings
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{NotFound, config_dir, read_text}
+import sysl.path.join
+import sysl.text.{lines, parse_int}
+
+// What a person may choose, in a small text file of `key = value` lines.
+//
+// **Nothing about the file may stop the window opening.** One that is absent is the defaults. A line
+// that cannot be read is reported, by its number, and leaves its own setting at the default; every
+// other line still counts.
+
+// Which colours the window is drawn in: whichever the system is set to, or always the ones named.
+enum Look
+    System
+    Light
+    Dark
+
+const DEFAULT_SIZE: int = 13
+const MIN_SIZE: int = 6
+const MAX_SIZE: int = 72
+
+const DEFAULT_SCROLLBACK: int = 10000
+const MAX_SCROLLBACK: int = 1000000
+
+struct Settings derives Eq
+    // A font's name, `Menlo`, or a font file; "" for the first monospaced one there is.
+    font: string
+
+    // The text size, in points.
+    size: int
+
+    // How many lines that have left the screen a tab keeps.
+    scrollback: int
+
+    // Whether Option, or Alt, is a Meta key rather than how an accent is typed.
+    option_as_meta: bool
+
+    // Whether the wheel sends arrow keys to a full-screen program that did not ask for the mouse.
+    wheel_arrows: bool
+
+    look: Look
+end Settings
+
+default_settings() -> Settings = Settings("", DEFAULT_SIZE, DEFAULT_SCROLLBACK, false, true, Look.System)
+
+// The settings a file gives, and what is wrong with it, a line each.
+struct Loaded
+    settings: Settings
+    problems: Buf[string]
+end Loaded
+
+// Where the settings are, or `None` where the system names no place for them.
+settings_file() -> Option[string] = config_dir().map(d -> join(join(d, "sysl-terminal"), "settings"))
+
+// The settings in `file`, over the defaults.
+load_settings(file: string) -> Loaded =
+    read_text(file) match
+        Ok(text) -> parse_settings(text)
+        Err(NotFound) -> Loaded(default_settings(), buf())
+        Err(e) ->
+            val problems: Buf[string] = buf()
+
+            problems.push(s"${file} could not be read: ${e}")
+            Loaded(default_settings(), problems)
+end load_settings
+
+// What `text` says, over the defaults. A `#` begins a comment line, and the last of two lines naming
+// one setting is the one that counts.
+parse_settings(text: string) -> Loaded
+    var s = default_settings()
+    val problems: Buf[string] = buf()
+    var n = 0
+
+    for raw in lines(text)
+        n += 1
+
+        val line = raw.trim()
+
+        if line.len == 0 || line.starts_with("#") then continue
+
+        line.index_of("=") match
+            None -> problems.push(s"line ${n}: '${line}' is not 'name = value'")
+            Some(at) ->
+                val key = line[0..<at].trim()
+                val word = line[at + 1..].trim()
+
+                take(&s, key, word) match
+                    Ok(_) -> ()
+                    Err(why) -> problems.push(s"line ${n}: ${why}")
+
+    Loaded(s, problems)
+end parse_settings
+
+private take(s: *Settings, key: string, word: string) -> Result[unit, string]
+    key match
+        "font" -> s.font = word
+        "size" -> s.size = whole(key, word, MIN_SIZE, MAX_SIZE)?
+        "scrollback" -> s.scrollback = whole(key, word, 0, MAX_SCROLLBACK)?
+        "option_as_meta" -> s.option_as_meta = yes_or_no(key, word)?
+        "wheel_arrows" -> s.wheel_arrows = yes_or_no(key, word)?
+        "theme" -> s.look = look(word)?
+        _ -> return Err(s"there is no setting '${key}'")
+
+    Ok(())
+end take
+
+private whole(key: string, word: string, lo: int, hi: int) -> Result[int, string]
+    parse_int(word) match
+        Ok(n) -> if n >= lo && n <= hi then return Ok(n)
+        Err(_) -> ()
+
+    Err(s"${key} is a whole number from ${lo} to ${hi}, not '${word}'")
+end whole
+
+private yes_or_no(key: string, word: string) -> Result[bool, string] =
+    word match
+        "yes" | "true" | "on" -> Ok(true)
+        "no" | "false" | "off" -> Ok(false)
+        _ -> Err(s"${key} is yes or no, not '${word}'")
+
+private look(word: string) -> Result[Look, string] =
+    word match
+        "system" -> Ok(Look.System)
+        "light" -> Ok(Look.Light)
+        "dark" -> Ok(Look.Dark)
+        _ -> Err(s"theme is system, light or dark, not '${word}'")

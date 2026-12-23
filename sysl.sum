@@ -1,0 +1,6 @@
+github.com/sysl-lang/plutovg v0.2.9 sha256:5648effc5414da4c8a4aae23de151b44b17a84f27faf3538a2614b4359962b2a
+github.com/sysl-lang/png v0.2.6 sha256:cb723d73ff26bf90c6b3006181c4cb020eb5019700230fd5fcdd7e6c9d3d187d
+github.com/sysl-lang/sdl3 v0.3.31 sha256:207cac2bc150bad5a67251eca50a84d4fce88b9134cad1539cee7c463681a04c
+github.com/sysl-lang/syslui v0.2.12 sha256:db9ef4350688458848d76382eda965d4c791e6ab3bdeddb8782f13febd31647e
+github.com/sysl-lang/syslui-sdl v0.2.42 sha256:7d8aa24523e40c491c74183203e166272982c1bf1171f1060330f7ed6eb52485
+github.com/sysl-lang/vterm v0.1.1 sha256:b8b951a283f0b4e378959be7d24d93757c48c73315f2578fecd1ae5220deb793

@@ -1,0 +1,57 @@
+module sh.sysl.terminal.fonts
+
+import sysl.fs.{is_file, remove_dir_all, temp_dir, write_text}
+import sysl.path.join
+
+@test("a font is found by name in the folders, spaces or none, and by its path")
+by_name()
+    val dir = temp_dir("terminal-fonts").unwrap()
+    val file = join(dir, "SomeMono-Regular.ttf")
+
+    write_text(file, "not really").unwrap()
+
+    assert(font_named("Some Mono", ["/nowhere", dir]) == Some(file), "spaces")
+    assert(font_named("SomeMono", [dir]) == Some(file), "none")
+    assert(font_named(file, []) == Some(file), "a path")
+    assert(font_named("Other", [dir]).is_none(), "absent")
+    assert(font_named("", [dir]).is_none(), "nothing")
+    assert(font_named("../SomeMono", [dir]).is_none(), "a way out of the folder")
+    assert(font_named(join(dir, "none.ttf"), []).is_none(), "a path to nothing")
+
+    // A file that is no font is not one to draw with, and does not stop the others being tried.
+    assert(!is_monospaced(file), "not a font")
+    assert(choose_font("Some Mono", [dir]).is_err(), "nothing usable")
+
+    remove_dir_all(dir).unwrap()
+end by_name
+
+// These two need a Mac's own fonts, and say nothing elsewhere.
+
+@test("Menlo is the usual font on a Mac, and Arial is refused with a reason")
+on_a_mac()
+    if !is_file("/System/Library/Fonts/Menlo.ttc") then return
+
+    val folders = font_folders()
+    val (usual, nothing) = choose_font("", folders.view()).unwrap()
+
+    assert_eq(usual, "/System/Library/Fonts/Menlo.ttc")
+    assert_eq(nothing, "")
+
+    val (instead, why) = choose_font("Arial", folders.view()).unwrap()
+
+    assert_eq(instead, usual)
+    assert(why.contains("Arial"), why)
+
+    val (_, absent) = choose_font("No Such Font", folders.view()).unwrap()
+
+    assert_eq(absent, "there is no font 'No Such Font'")
+end on_a_mac
+
+@test("a monospaced font is told from one that is not")
+monospaced()
+    if !is_file("/System/Library/Fonts/Supplemental/Arial.ttf") then return
+
+    assert(is_monospaced("/System/Library/Fonts/Menlo.ttc"), "Menlo")
+    assert(is_monospaced("/System/Library/Fonts/Supplemental/Courier New.ttf"), "Courier New")
+    assert(!is_monospaced("/System/Library/Fonts/Supplemental/Arial.ttf"), "Arial")
+end monospaced

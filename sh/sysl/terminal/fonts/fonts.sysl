@@ -1,0 +1,105 @@
+module sh.sysl.terminal.fonts
+
+import sh.sysl.plutovg
+import sysl.buf.{Buf, buf}
+import sysl.fs.{home_dir, is_file}
+import sysl.path.{is_absolute, join}
+
+// Which font file the window is drawn with.
+//
+// A font is asked for by name, and found by its file's: `Menlo` is `Menlo.ttc` in one of the folders the
+// system keeps fonts in, `DejaVu Sans Mono` is `DejaVuSansMono.ttf`. A name that is a path is that file.
+
+// The monospaced faces looked for when none is asked for, the likeliest first.
+private val USUAL = ["Menlo", "SFNSMono", "Monaco", "DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono",
+                     "Ubuntu Mono", "Courier New"]
+
+// The folders of a Mac, then those the common Linux distributions use.
+font_folders() -> Buf[string]
+    val out: Buf[string] = buf()
+
+    home_dir() match
+        Some(h) ->
+            out.push(join(h, "Library/Fonts"))
+            out.push(join(h, ".local/share/fonts"))
+        None -> ()
+
+    for d in ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts",
+              "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/dejavu", "/usr/share/fonts/TTF",
+              "/usr/share/fonts/dejavu-sans-mono-fonts", "/usr/share/fonts/truetype/liberation",
+              "/usr/share/fonts/truetype/noto", "/usr/share/fonts/truetype/ubuntu"]
+        out.push(d)
+
+    out
+end font_folders
+
+// The file of the regular face of the font called `name`, looked for in `folders`.
+font_named(name: string, folders: []const string) -> Option[string]
+    if name == "" then return None
+    if is_absolute(name) then return if is_file(name) then Some(name) else None
+
+    // A name is not a path into or out of the folders.
+    if name.contains("/") then return None
+
+    val close = without_spaces(name)
+
+    for d in folders
+        for stem in [name, close]
+            for tail in ["", "-Regular", " Regular"]
+                for kind in [".ttc", ".ttf", ".otf"]
+                    val file = join(d, s"${stem}${tail}${kind}")
+
+                    if is_file(file) then return Some(file)
+
+    None
+end font_named
+
+// The font to draw with when `wanted` was asked for, and what to say if it is not that one. An error is
+// a machine with no monospaced font at all.
+choose_font(wanted: string, folders: []const string) -> Result[(string, string), string]
+    var why = ""
+
+    if wanted != ""
+        font_named(wanted, folders) match
+            Some(file) ->
+                if is_monospaced(file) then return Ok((file, ""))
+
+                why = s"the font '${wanted}' is not a monospaced one that can be read"
+            None -> why = s"there is no font '${wanted}'"
+
+    for name in USUAL
+        font_named(name, folders) match
+            Some(file) -> if is_monospaced(file) then return Ok((file, why))
+            None -> ()
+
+    Err("no monospaced font was found; 'font' in the settings file may name one")
+end choose_font
+
+// Whether the font opens, and its thin and wide letters advance alike.
+is_monospaced(file: string) -> bool
+    val face = plutovg.font(file) match
+        Some(f) -> f
+        None -> return false
+    val surface = plutovg.surface(1, 1) match
+        Some(s) -> s
+        None -> return false
+    val canvas = plutovg.canvas(surface) match
+        Some(c) -> c
+        None -> return false
+
+    canvas.set_font(face, 100.0)
+
+    val thin = canvas.text_extents("iiii").advance
+    val wide = canvas.text_extents("MMMM").advance
+
+    wide > 0.0 && thin == wide
+end is_monospaced
+
+private without_spaces(s: string) -> string
+    var out = ""
+
+    for ch in s.chars
+        if ch != ' ' then out = s"${out}${ch}"
+
+    out
+end without_spaces

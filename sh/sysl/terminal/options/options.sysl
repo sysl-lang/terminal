@@ -1,0 +1,62 @@
+module sh.sysl.terminal.options
+
+import sysl.buf.{Buf, buf}
+
+// The command line.
+
+const USAGE: string = "usage: terminal [<directory>] [-e <program> [<argument>...]]"
+
+struct Options
+    // Where the first tab starts; "" for the home directory.
+    dir: string
+
+    // The program the first tab runs instead of a shell, and its arguments; "" for a shell.
+    program: string
+    args: Buf[string]
+
+    // Whether only the usage was asked for.
+    help: bool
+
+    // A Unix socket to be driven over, for looking at the window without a person at it.
+    control: string
+end Options
+
+// The options in `args`, the program's own name not among them.
+//
+// **Everything after `-e` belongs to the program named there**, whatever it looks like, and goes to it
+// an argument to an argument: no shell reads it.
+parse_options(args: []const string) -> Result[Options, string]
+    val rest: Buf[string] = buf()
+    val o = Options("", "", rest, false, "")
+    var out = o
+    var i = 0usize
+
+    while i < args.len
+        val a = args[i]
+
+        i += 1
+
+        if a == "-e"
+            if i == args.len || args[i] == "" then return Err(s"-e takes a program (${USAGE})")
+
+            out.program = args[i]
+            rest.extend(args[i + 1..])
+            return Ok(out)
+
+        if a == "--help" || a == "-h"
+            out.help = true
+        elif a == "--control"
+            if i == args.len then return Err(s"--control takes a socket's name (${USAGE})")
+
+            out.control = args[i]
+            i += 1
+        elif a.starts_with("-")
+            return Err(s"there is no option '${a}' (${USAGE})")
+        elif out.dir != ""
+            return Err(s"one directory, not '${out.dir}' and '${a}' (${USAGE})")
+        else
+            out.dir = a
+    end while
+
+    Ok(out)
+end parse_options

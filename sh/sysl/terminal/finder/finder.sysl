@@ -1,0 +1,66 @@
+module sh.sysl.terminal.finder
+
+import sh.sysl.vterm.Terminal
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_unchecked
+
+// Finding text in what a terminal has shown.
+
+// The lines of `t` where `needle` begins, oldest first and one for each time it does, numbered as
+// `Terminal.line` numbers them. Text the terminal wrapped is searched as the one line it was.
+//
+// **Case counts only when the needle has a capital in it.** On the alternate screen the scrollback is
+// not that screen's, and only what is shown is searched.
+matches(t: &Terminal, needle: string) -> Buf[int]
+    val out: Buf[int] = buf()
+
+    if needle == "" then return out
+
+    val fold = needle.to_lower() == needle
+    val end = t.line_count()
+    var a = if t.on_alt then t.scrollback_len() else 0
+
+    while a < end
+        // One line as it was written: its rows' text end to end, and where each begins in it.
+        val text: Buf[u8] = buf()
+        val starts: Buf[usize] = buf()
+        val first = a
+
+        loop
+            starts.push(text.len())
+
+            val row = t.row_text(t.line(a))
+
+            text.extend((if fold then row.to_lower() else row).bytes)
+            a += 1
+
+            if a >= end || !t.continues(a - 1) then break
+        end loop
+
+        val whole = from_utf8_unchecked(text.view())
+        var from = 0usize
+        var row = 0usize
+
+        loop
+            whole[from..].index_of(needle) match
+                Some(i) ->
+                    val at = from + i
+
+                    while row + 1 < starts.len() && starts[row + 1] <= at
+                        row += 1
+
+                    out.push(first + int(row))
+                    from = at + needle.len
+                None -> break
+        end loop
+    end while
+
+    out
+end matches
+
+// Brings line `a` into view, in the middle where there is room round it.
+show_line(t: &Terminal, a: int)
+    val top = a - t.rows / 2
+
+    t.scroll_view(t.scrollback_len() - top - t.view_offset)
+end show_line

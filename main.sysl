@@ -1,0 +1,90 @@
+// A terminal in a window.
+//
+//     terminal [<directory>] [-e <program> [<argument>...]]
+//
+// This file joins `sh.sysl.terminal.window`, which is everything the program does, to a real window,
+// the clipboard and the browser.
+
+import sh.sysl.sdl3.{Event, KMOD_ALT, KMOD_CTRL, KMOD_GUI, KMOD_SHIFT, clipboard_text, set_clipboard_text}
+import sh.sysl.terminal.fonts.{choose_font, font_folders}
+import sh.sysl.terminal.keys.Held
+import sh.sysl.terminal.links.opener
+import sh.sysl.terminal.options.{USAGE, parse_options}
+import sh.sysl.terminal.session.{Start, login_shell}
+import sh.sysl.terminal.settings.{Loaded, default_settings, load_settings, settings_file}
+import sh.sysl.terminal.window.{Host, Window, screen, window}
+import sh.sysl.ui_sdl.{Dark, app, appearance, focus, run, set_title, stop}
+import sysl.{MacOS, os}
+import sysl.buf.buf
+import sysl.fs.is_dir
+
+const WIDTH: int = 860
+const HEIGHT: int = 560
+
+main(args: []string)
+    going(args[1..]) match
+        Ok(_) -> ()
+        Err(why) ->
+            eprintln("terminal:", why)
+            exit(1)
+end main
+
+private going(args: []string) -> Result[unit, string]
+    val o = parse_options(args)?
+    val file = settings_file()
+
+    if o.help
+        println(USAGE)
+        println(s"settings: ${file.unwrap_or("nowhere on this system")}")
+        return Ok(())
+
+    val loaded = file match
+        Some(f) -> load_settings(f)
+        None -> Loaded(default_settings(), buf())
+    val (font, why) = choose_font(loaded.settings.font, font_folders().view())?
+
+    if why != "" then loaded.problems.push(why)
+
+    for p in loaded.problems
+        eprintln("terminal: settings:", p)
+
+    if o.dir != "" && !is_dir(o.dir) then return Err(s"there is no directory '${o.dir}'")
+
+    val browser = opener()
+    val w = window(loaded.settings, Host(to_clipboard, clipboard_text, uri -> browser.open(uri), retitle,
+                                         id -> focus(id), stop, () -> appearance() == Dark, os() == MacOS))
+    val shell = login_shell()
+
+    w.open_tab(if o.program != "" then Start(o.program, o.args, o.dir, false)
+               else Start(shell.program, shell.args, o.dir, true))?
+
+    if loaded.problems.len() > 0 then w.say(s"Settings: ${loaded.problems[0]}")
+
+    val on_frame: &Fn(real) -> unit = dt ->
+        w.tick(dt)
+        browser.tidy()
+
+    run(app("Terminal", () -> screen(w), () -> w.theme().ground, WIDTH, HEIGHT, on_event = e -> heard(w, e),
+            font = font, size = f32(loaded.settings.size), control = o.control, hidden = o.control != "",
+            on_frame = on_frame))
+end going
+
+private to_clipboard(text: string)
+    val _ = set_clipboard_text(text)
+
+private retitle(title: string)
+    val _ = set_title(title)
+
+private heard(w: &Window, e: Event) -> bool =
+    e.kind() match
+        Quit | WindowCloseRequested ->
+            w.ask_to_quit()
+            true
+        KeyDown ->
+            val m = e.key_mod()
+
+            w.key_down(e.key_code(), Held((m & KMOD_SHIFT) != 0, (m & KMOD_CTRL) != 0, (m & KMOD_ALT) != 0,
+                                          (m & KMOD_GUI) != 0))
+        TextInput -> w.text_typed()
+        _ -> false
+end heard

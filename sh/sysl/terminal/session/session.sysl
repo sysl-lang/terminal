@@ -1,0 +1,199 @@
+module sh.sysl.terminal.session
+@requires(posix, libc)
+
+import sh.sysl.terminal.safety.clean_title
+import sh.sysl.terminal.settings.Settings
+import sh.sysl.ui_terminal.{TerminalView, terminal_view}
+import sh.sysl.vterm.terminal
+import sh.sysl.vterm.pty.{Pty, spawn_shell}
+import sysl.{MacOS, os}
+import sysl.buf.{Buf, buf}
+import sysl.env
+import sysl.fs.{home_dir, is_file}
+import sysl.path.file_name
+import sysl.posix.tty.WindowSize
+import sysl.process.{Status, Var, children}
+import sysl.time.millis
+
+// One tab's program on its terminal, and the view of it.
+
+// The most reads of a program's output one frame makes. Each is a few hundred kilobytes, so a flood is
+// caught up with quickly and a key is still heard soon.
+private const READS: int = 4
+
+// What a program is started with.
+struct Start
+    program: string
+    args: Buf[string]
+
+    // "" for the home directory.
+    dir: string
+
+    // Whether it is a shell, which has a job running only while it has a child.
+    shell: bool
+end Start
+
+// The person's shell, as a login shell.
+login_shell() -> Start
+    val args: Buf[string] = buf()
+
+    args.push("-l")
+    Start(shell_among([env.get("SHELL").unwrap_or("")]), args, "", true)
+end login_shell
+
+// The first of `wanted` that is a program's full path, or `/bin/sh`.
+shell_among(wanted: []const string) -> string
+    for w in wanted
+        if w.starts_with("/") && is_file(w) then return w
+
+    "/bin/sh"
+end shell_among
+
+// How a program ended: "" as it should, or what to say about it.
+ending(name: string, how: Status) -> string =
+    how match
+        Exited(0) -> ""
+        Exited(code) -> s"${name} ended with exit code ${code}"
+        Signalled(n) -> s"${name} was ended by signal ${n}"
+        TimedOut -> s"${name} was stopped"
+
+struct Session
+    /** The view of the terminal, whose `id` is the session's too. */
+    view: &TerminalView
+
+    /** The program's name, for a tab whose program has set no title. */
+    name: string
+
+    /** Whether the bell has rung since this was last looked at. */
+    rung: bool
+
+    /** Whether the program is gone, and what to say if it did not go as it should. */
+    over: bool
+    fault: string
+
+    private shell: bool
+    private pty: &Pty
+    private bells: int
+
+    id(self) -> int = self.view.id
+
+    /** The title the program set, or its name. */
+    title(self) -> string
+        val t = clean_title(self.view.term.title)
+
+        if t == "" then self.name else t
+    end title
+
+    /** Takes what the program has written. It never waits. True when there is something new to show. */
+    tick(*self) -> bool
+        if self.over then return false
+
+        val before = self.view.term.title
+        var fed = false
+
+        for _ in 0..<READS
+            self.pty.pump(&*self.view.term, millis(0)) match
+                Ok(n) ->
+                    if n == 0 then break
+
+                    fed = true
+                Err(e) ->
+                    self.finish(s"${self.name} can no longer be read: ${e}")
+                    return true
+
+        if self.view.term.bells != self.bells
+            self.bells = self.view.term.bells
+            self.rung = true
+
+        // **The program's own end is what counts, not its terminal's**, which a job it left behind may
+        // hold open. While output is still arriving there may be more, so the end waits for a quiet tick.
+        if !fed
+            self.pty.status() match
+                Ok(Some(how)) ->
+                    self.finish(ending(self.name, how))
+                    return true
+                Ok(None) -> ()
+                Err(e) ->
+                    self.finish(s"${self.name} is gone: ${e}")
+                    return true
+
+        fed || self.view.term.title != before
+    end tick
+
+    /** Whether closing this would end something: a job in a shell, or a program that is not a shell. */
+    busy(self) -> bool
+        if self.over then return false
+        if !self.shell then return true
+
+        children(self.pty.pid()) match
+            Ok(c) -> c.len() > 0
+            // Asking first is the mistake that loses nothing.
+            Err(_) -> true
+    end busy
+
+    /** Hangs up, which ends a program that does not ask otherwise. */
+    hang_up(*self)
+        val _ = self.pty.close()
+
+    /** Whether the program has ended, asked of one that was hung up. */
+    gone(self) -> bool =
+        self.pty.status() match
+            Ok(how) -> how.is_some()
+            Err(_) -> true
+
+    private finish(*self, fault: string)
+        self.over = true
+        self.fault = fault
+end Session
+
+// What a session tells the window, beside what its terminal shows.
+struct Ears
+    open: &Fn(string) -> unit
+    hover: &Fn(string) -> unit
+    copy: &Fn(string) -> unit
+    paste: &Fn() -> unit
+end Ears
+
+// Starts a program in a view whose id is `id`.
+start(id: int, what: Start, s: Settings, ears: Ears) -> Result[&Session, string]
+    val name = file_name(what.program).unwrap_or(what.program)
+    val dir = if what.dir != "" then what.dir else home_dir().unwrap_or("/")
+    val pty = spawn_shell(what.program, what.args.view(), dir, own_vars().view(), WindowSize(24, 80)) match
+        Ok(p) -> p
+        Err(e) -> return Err(s"${what.program} could not be started in ${dir}: ${e}")
+
+    // **Neither callback says what went wrong**: a write or a resize fails only when the program has
+    // gone, which reading its output and its status tell. They hold the pseudo-terminal and not the
+    // session, which holds the view that holds them.
+    val typed: &Fn([]const u8) -> unit = bytes ->
+        val _ = pty.write(bytes)
+    val resized: &Fn(int, int) -> unit = (rows, cols) ->
+        val _ = pty.resize(rows, cols)
+    val view = terminal_view(terminal(24, 80, s.scrollback), id, typed, resized, ears.open, ears.hover, ears.copy,
+                             ears.paste)
+
+    view.option_as_meta = s.option_as_meta
+    view.wheel_sends_arrows = s.wheel_arrows
+    Ok(Session(view, name, false, false, "", what.shell, pty, 0))
+end start
+
+// What the programs are told of the terminal, beyond the `TERM` the pseudo-terminal sets.
+//
+// **A program started from the Dock has no locale**, and without one a shell takes every accent for two
+// characters; a Mac has a locale of its own for just this.
+private own_vars() -> Buf[Var]
+    val out: Buf[Var] = buf()
+
+    out.push(Var("TERM_PROGRAM", "sysl-terminal"))
+    out.push(Var("TERM_PROGRAM_VERSION", "0.0.1"))
+
+    val told = ["LANG", "LC_ALL", "LC_CTYPE"]
+    var any = false
+
+    for v in told
+        if env.get(v).unwrap_or("") != "" then any = true
+
+    if !any then out.push(Var("LC_CTYPE", if os() == MacOS then "UTF-8" else "C.UTF-8"))
+
+    out
+end own_vars
