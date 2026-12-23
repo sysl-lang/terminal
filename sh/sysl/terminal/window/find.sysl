@@ -115,7 +115,7 @@ private[window] struct Finder
                 self.stand(t, found, if i < self.of then self.of - i else 1)
             None -> ()
 
-        // How far the bar is to go, or 0 while it cannot be told.
+        // The oldest match's number, or 0 while the search may still find an older one.
         val end = if self.more then 0 else self.of
         val (to, show) = self.aim match
             None -> return self.rest(t, found)

@@ -127,6 +127,11 @@ in_sight()
     b.f.go(true)
     assert(b.says(1, 2) && b.view.term.view_offset == 0, b.state())
     assert_eq(b.marked(CURRENT), 1)
+
+    // Near the top of the screen is in sight too, and the view goes on following what is written.
+    b.view.feed("\r\nab high\r\n1\r\n2\r\n3".bytes)
+    b.f.look_for("high")
+    assert(b.says(1, 1) && b.view.term.view_offset == 0, b.state())
 end in_sight
 
 @test("a long scrollback is searched over many frames, the current match keeping its number while the count grows")
