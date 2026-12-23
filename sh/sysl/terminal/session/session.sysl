@@ -50,6 +50,12 @@ ending(name: string, how: Status) -> string =
         Signalled(n) -> s"${name} was ended by signal ${n}"
         TimedOut -> s"${name} was stopped"
 
+// How soon to look again at what a descriptor does not tell, at first and at most, in seconds; and how
+// often for a shell's end where that is never told.
+private const FIRST_LOOK: real = 0.01
+private const LONGEST_LOOK: real = 0.5
+private const ELSEWHERE_LOOK: real = 1.0
+
 struct Session
     /** The view of the terminal, whose `id` is the session's too. */
     view: &TerminalView
@@ -68,6 +74,11 @@ struct Session
     private program: &Shell
     private bells: int
 
+    // How long to leave it before looking again, when its descriptor would not tell; and how much of
+    // what was typed the program had not taken at the last look.
+    private again: Option[real]
+    private unsent: usize
+
     id(self) -> int = self.view.id
 
     /** The title the program set, or its name. */
@@ -82,6 +93,7 @@ struct Session
         if self.over then return false
 
         self.program.tick()
+        self.again = self.next_look()
 
         if self.view.term.bells != self.bells
             self.bells = self.view.term.bells
@@ -101,6 +113,36 @@ struct Session
 
         self.over
     end tick
+
+    /** The descriptor that has something to read when there is something for `tick` to do, or `None`
+     * once it never will again. **A terminal at its end is always ready**, so it is not to be waited on.
+     */
+    fd(self) -> Option[int] =
+        if self.over || self.program.pty.ended() then None else self.program.fd().ok()
+
+    /** In how many seconds `tick` is wanted though the descriptor says nothing; `None` when it need not
+     * be before then.
+     */
+    due(self) -> Option[real] = if self.over then None else self.again
+
+    // What the descriptor does not tell: that there is room for more of what was typed, and that a
+    // program has ended which closed its terminal first. Both are looked for less and less often while
+    // nothing comes of it, so a program that has stopped reading costs little.
+    private next_look(*self) -> Option[real]
+        val unsent = self.program.pty.unsent()
+        val moved = unsent != self.unsent
+
+        self.unsent = unsent
+
+        if unsent > 0 && moved then Some(0.0)
+        elif unsent > 0 || self.program.pty.ended()
+            Some(self.again.filter(s -> s > 0.0).map(s -> (s * 2.0).min(LONGEST_LOOK)).unwrap_or(FIRST_LOOK))
+
+        // **Only a Mac ends a terminal with the shell it was opened for.** Elsewhere a job left behind
+        // holds it open, and nothing is heard of the shell's end.
+        elif os() != MacOS then Some(ELSEWHERE_LOOK)
+        else None
+    end next_look
 
     /** Makes the terminal `rows` by `cols`, for a session whose view is not on screen; one that is
      * takes the size there is room for.
@@ -152,7 +194,7 @@ start(id: int, what: Start, s: Settings, ears: Ears) -> Result[&Session, string]
 
     program.view.option_as_meta = s.option_as_meta
     program.view.wheel_sends_arrows = s.wheel_arrows
-    Ok(Session(program.view, name, false, false, "", what.shell, program, 0))
+    Ok(Session(program.view, name, false, false, "", what.shell, program, 0, None, 0))
 end start
 
 // What the programs are told of the terminal, beyond the `TERM` the pseudo-terminal sets.

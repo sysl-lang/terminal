@@ -3,7 +3,7 @@ module sh.sysl.terminal.window
 
 import sh.sysl.terminal.keys.Command
 import sh.sysl.terminal.session.Session
-import sh.sysl.ui.{Canvas, Rect, Role, Size, Variant, View, button, column, row, spacer, text, text_field}
+import sh.sysl.ui.{Canvas, Rect, Role, Selection, Size, Variant, View, button, column, row, spacer, text, text_field}
 import sysl.buf.{Buf, buf}
 
 // How the window looks: the tabs when there are several, the terminal, and a bar under it while
@@ -89,6 +89,13 @@ impl View for Stage
         self.terminal.paint(c, r)
         self.w.drawn(self.session)
         self.w.typing_in_find = c.focus() == FIND
+
+        // **Also where the field had the keyboard already**, which moving it there does nothing to. This
+        // is painted before the field, which starts from what is said here.
+        if self.w.select_needle && self.w.typing_in_find
+            c.edit(Selection(0, self.w.needle.read().len))
+
+        self.w.select_needle = false
 
         if self.w.flashing() then c.stroke(r, c.theme().warning, EDGE, 0, 0)
 

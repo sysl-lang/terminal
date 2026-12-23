@@ -3,7 +3,9 @@ module sh.sysl.terminal.session
 
 import sh.sysl.terminal.settings.default_settings
 import sh.sysl.ui.{Key, Rect, Recorder, press, recorder, render, typed}
+import sysl.{MacOS, os}
 import sysl.buf.{Buf, buf}
+import sysl.io.wait.{Readable, ready}
 import sysl.process.{Exited, Signalled}
 import sysl.time.{millis, monotonic, seconds, sleep}
 
@@ -124,6 +126,62 @@ left_behind()
     assert(until(s, () -> s.over), "ended")
     assert(monotonic() - began < seconds(8), "without waiting for the job")
 end left_behind
+
+@test("a shell that ends is heard of through its descriptor, though a job of its own holds the terminal")
+end_is_heard()
+    // Elsewhere it is asked about once a second instead.
+    if os() != MacOS then return
+
+    val s = command("/bin/sh", ["-c", "trap '' HUP; sleep 0.3; sleep 20 & exit 0"])
+
+    s.tick()
+    assert_eq(s.due(), None)
+    assert(ready(s.fd().unwrap(), Readable, seconds(8)).unwrap(), "heard")
+    assert(until(s, () -> s.over), "ended")
+    assert_eq(s.fd(), None)
+    assert_eq(s.due(), None)
+end end_is_heard
+
+@test("a program that closes its terminal and goes on costs little, and its end is noticed")
+closed_early()
+    val s = command("/bin/sh", ["-c", "exec <&- >&- 2>&-; sleep 1.5; exit 5"])
+
+    // A Mac's terminal is not at its end until its shell is, whatever the shell has closed.
+    if os() == MacOS
+        sleep(millis(300))
+        s.tick()
+        assert_eq(s.due(), None)
+        assert(ready(s.fd().unwrap(), Readable, seconds(8)).unwrap(), "heard")
+    else
+        assert(until(s, () -> s.fd().is_none()), "at its end")
+
+        for _ in 0..<20
+            s.tick()
+
+        assert_eq(s.due(), Some(0.5))
+
+    assert(until(s, () -> s.over), "ended")
+    assert_eq(s.fault, "sh ended with exit code 5")
+end closed_early
+
+@test("typing a program has not taken is sent as it makes room, and not asked about after")
+slow_to_read()
+    val s = command("/bin/sh", ["-c", "stty raw -echo; echo ready; sleep 0.5; head -c 100000 | wc -c; sleep 30"])
+
+    assert(until(s, () -> shows(s, "ready")), "ready")
+
+    s.view.paste("x".repeat(100000))
+    s.tick()
+    assert(s.due().is_some(), "some of it waits")
+
+    for _ in 0..<20
+        s.tick()
+
+    assert(s.due().unwrap() > 0.1, "and it is not asked about all the time")
+    assert(until(s, () -> shows(s, "100000")), "all of it came")
+    s.tick()
+    assert_eq(s.due(), if os() == MacOS then None else Some(1.0))
+end slow_to_read
 
 @test("a key pressed after a program has ended loses neither its last words nor how it ended")
 late_key()

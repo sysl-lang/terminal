@@ -5,8 +5,10 @@ import sh.sysl.terminal.keys.{Command, Held}
 import sh.sysl.terminal.session.Start
 import sh.sysl.terminal.settings.{Settings, default_settings}
 import sh.sysl.ui.{Key, Rect, Recorder, press, recorder, render, typed}
+import sh.sysl.vterm.Terminal
 import sysl.buf.{Buf, buf}
-import sysl.time.{millis, monotonic, seconds, sleep}
+import sysl.io.wait.{Readable, ready}
+import sysl.time.{millis, monotonic, seconds, sleep, whole_millis}
 
 // The window driven without one: real shells, a recorder for the screen, and a host that writes down
 // what it was asked.
@@ -15,6 +17,9 @@ private struct World
     w: &Window
     c: Recorder
     told: &Told
+
+    // How many of the asked for moves of the keyboard have been made.
+    moved: usize
 end World
 
 private struct Told
@@ -25,19 +30,36 @@ private struct Told
     clipboard: string
     quits: int
     dark: bool
+
+    // The descriptors being watched, and whether none can be.
+    watched: Buf[int]
+    blind: bool
 end Told
 
 private val PLAIN = Held(false, false, false, false)
 private val CMD = Held(false, false, false, true)
 
 private world(settings: Settings = default_settings()) -> &World
-    val t: &Told = Told(buf(), buf(), buf(), "", "", 0, true)
+    val t: &Told = Told(buf(), buf(), buf(), "", "", 0, true, buf(), false)
     val opened: &Fn(string) -> Result[unit, string] = uri ->
         t.opened.push(uri)
         Ok(())
-    val host = Host(s -> t.copied.push(s), () -> t.clipboard, opened, s -> t.title = s, id -> t.focused.push(id), () -> t.quits += 1, () -> t.dark, true)
+    val watch: &Fn(int) -> bool = fd ->
+        if !t.blind then t.watched.push(fd)
 
-    World(window(settings, host), recorder(), t)
+        !t.blind
+    val unwatch: &Fn(int) -> unit = fd ->
+        // One that is closed already has no number to be known by.
+        ready(fd, Readable, millis(0)).expect("still open")
+        t.watched.remove(t.watched.view().index_of(fd).expect("watched"))
+        ()
+    val host = Host(s -> t.copied.push(s), () -> t.clipboard, opened, s -> t.title = s, id -> t.focused.push(id),
+                    () -> t.quits += 1, watch, unwatch, () -> t.dark, true)
+    val o: &World = World(window(settings, host), recorder(), t, 0)
+
+    // As the frame loop does, so that a field copies to the clipboard the window pastes from.
+    o.c.board.share_clipboard(() -> t.clipboard, s -> t.clipboard = s)
+    o
 end world
 
 private add(o: &World, script: string, shell: bool = false)
@@ -52,7 +74,10 @@ end add
 private frame(o: &World, dt: real = 0.016)
     o.w.tick(dt)
 
-    if o.told.focused.len() > 0 then o.c.take_focus(o.told.focused[o.told.focused.len() - 1])
+    // **Once for each time it was asked**, since a field given the keyboard has its text selected.
+    if o.told.focused.len() > o.moved
+        o.moved = o.told.focused.len()
+        o.c.take_focus(o.told.focused[o.moved - 1])
 
     o.c.ops.clear()
     o.c.taps.reset()
@@ -73,14 +98,14 @@ private until(o: &World, f: &Fn() -> bool) -> bool
     false
 end until
 
-private shows(o: &World, want: string) -> bool
-    val t = o.w.current().unwrap().view.term
+private shows(o: &World, want: string) -> bool = on_it(o.w.current().unwrap().view.term, want)
 
+private on_it(t: &Terminal, want: string) -> bool
     for i in 0..<t.rows
         if t.text(i).contains(want) then return true
 
     false
-end shows
+end on_it
 
 private drew(o: &World, want: string) -> bool
     for line in o.c.ops
@@ -637,6 +662,225 @@ idle()
 
     assert_eq(sh.sysl.ui.writes(), before)
 end idle
+
+// The window's loop as it is when it sleeps: a frame only when something watched has something to read,
+// or when one is due. Answers how many frames it took for `f` to be so.
+private sleeping_until(o: &World, f: &Fn() -> bool) -> int
+    val deadline = monotonic() + seconds(20)
+    var frames = 0
+    var slept = 0.016
+
+    while monotonic() < deadline
+        frame(o, slept)
+        frames += 1
+
+        if f() then return frames
+
+        val began = monotonic()
+        val until = o.w.due().map(s -> began + millis(i64(s * 1000.0))).unwrap_or(deadline)
+
+        while monotonic() < until && !anything_to_read(o)
+            sleep(millis(1))
+
+        slept = real(whole_millis(monotonic() - began)) / 1000.0
+    end while
+
+    assert(false, s"never, in ${frames} frames")
+    frames
+end sleeping_until
+
+private anything_to_read(o: &World) -> bool
+    for fd in o.told.watched
+        if ready(fd, Readable, millis(0)).unwrap() then return true
+
+    false
+end anything_to_read
+
+// Frames until the window would sleep.
+private settle(o: &World) = assert(until(o, () -> o.w.due().is_none()), s"due in ${o.w.due()}")
+
+@test("a window whose programs are quiet is due no frame, and each tab is watched")
+at_rest()
+    val o = world()
+
+    add(o, "echo one; sleep 30")
+    add(o, "echo two; sleep 30")
+    add(o, "echo three; sleep 30")
+    assert(until(o, () -> shows(o, "three")), "up")
+    settle(o)
+    assert_eq(o.told.watched.len(), 3usize)
+end at_rest
+
+@test("a tab is unwatched before it is closed, when its program ends, and when the window does")
+unwatching()
+    val o = world()
+
+    add(o, "sleep 30")
+    add(o, "sleep 30")
+    add(o, "sleep 0.3; exit 3")
+    frame(o)
+    assert_eq(o.told.watched.len(), 3usize)
+
+    // The host's `unwatch` fails the test where the descriptor has been closed already.
+    o.w.ask_to_close(0)
+    o.w.answer(true)
+    assert_eq(o.told.watched.len(), 2usize)
+    assert(o.w.due().is_some(), "its program is seen off")
+
+    // One that failed stays up, and its terminal's end is not to be heard of for ever.
+    assert(until(o, () -> o.w.tabs[1].over), "ended")
+    assert_eq(o.w.tabs.len(), 2usize)
+    assert_eq(o.told.watched.len(), 1usize)
+    settle(o)
+
+    o.w.ask_to_quit()
+    o.w.answer(true)
+    assert_eq(o.told.quits, 1)
+    assert_eq(o.told.watched.len(), 0usize)
+end unwatching
+
+@test("a tab that cannot be watched is looked at every frame")
+unwatchable()
+    val o = world()
+
+    o.told.blind = true
+    add(o, "echo up; sleep 30")
+    assert(until(o, () -> shows(o, "up")), "up")
+    assert_eq(o.w.due(), Some(0.0))
+end unwatchable
+
+@test("a sleeping window shows what a program writes, and drains a tab behind to its end")
+woken()
+    val o = world()
+
+    add(o, "sleep 0.3; seq 1 200000; echo done >&2; sleep 30")
+    add(o, "sleep 0.2; echo here; sleep 30")
+
+    val back = o.w.tabs[0].view.term
+
+    assert(sleeping_until(o, () -> shows(o, "here")) < 30, "few frames")
+    sleeping_until(o, () -> on_it(back, "done"))
+end woken
+
+@test("a sleeping window notices a shell that ends, though a job of its own holds the terminal")
+woken_by_the_end()
+    val o = world()
+
+    add(o, "sleep 30")
+    add(o, "trap '' HUP; sleep 0.3; sleep 20 & exit 0")
+    assert(sleeping_until(o, () -> o.w.tabs.len() == 1) < 40, "few frames")
+    settle(o)
+end woken_by_the_end
+
+@test("a bell and a note are lit for their time, however long the window had slept")
+after_sleep()
+    val o = world()
+
+    add(o, "sleep 0.3; printf '\\007'; sleep 30")
+    frame(o)
+    sleep(millis(600))
+    frame(o, 3600.0)
+    assert(o.w.flashing(), "lit")
+    assert(o.w.due().unwrap() <= 0.15, "and due to go out")
+    frame(o, 0.2)
+    assert(!o.w.flashing(), "out")
+    settle(o)
+
+    o.w.say("a word")
+    frame(o, 3600.0)
+    assert_eq(o.w.note, "a word")
+    assert(o.w.due().unwrap() <= 6.0, "due to go")
+    frame(o, 5.9)
+    assert_eq(o.w.note, "a word")
+    frame(o, 0.2)
+    assert_eq(o.w.note, "")
+    settle(o)
+end after_sleep
+
+@test("a search still running keeps the window awake, and one that is over does not")
+searching_awake()
+    val o = world()
+
+    add(o, "seq 1 9000; echo end; sleep 30")
+    assert(until(o, () -> shows(o, "end")), "written")
+    settle(o)
+    o.w.needle.set("absent")
+    o.w.key_down(u32('f'), CMD)
+    assert_eq(o.w.found(), "…")
+    assert_eq(o.w.due(), Some(0.0))
+    settle(o)
+    assert_eq(o.w.found(), "none")
+end searching_awake
+
+@test("while the find field has the keyboard its editing keys are its own")
+field_keys()
+    val o = world()
+
+    add(o, "echo ready; sleep 30")
+    assert(until(o, () -> shows(o, "ready")), "ready")
+    o.w.key_down(u32('f'), CMD)
+
+    // In the same batch of events, before a frame has been drawn.
+    assert(!o.w.key_down(u32('a'), CMD), "the field's already")
+    frame(o)
+    o.c.key(typed("ready"))
+    frame(o)
+
+    // Each is offered to the window first, as the loop does, and then to the view with the keyboard.
+    val chord: &Fn(string, char, bool) -> unit = (letter, code, shift) ->
+        assert(!o.w.key_down(u32(code), Held(shift, false, false, true)), letter)
+        o.c.key(press(Key.Typed(letter), shift = shift, cmd = true))
+        frame(o)
+
+    chord("a", 'a', false)
+    chord("c", 'c', false)
+    assert_eq(o.told.clipboard, "ready")
+    assert_eq(o.told.copied.len(), 0usize)
+    chord("x", 'x', false)
+    assert_eq(o.w.needle.read(), "")
+    chord("v", 'v', false)
+    chord("v", 'v', false)
+    assert_eq(o.w.needle.read(), "readyready")
+    chord("z", 'z', false)
+    assert_eq(o.w.needle.read(), "ready")
+    chord("z", 'z', true)
+    assert_eq(o.w.needle.read(), "readyready")
+    assert(o.w.question().is_none(), "nothing was pasted into the program")
+end field_keys
+
+@test("find opened again has its old words selected, so typing replaces them")
+reopened()
+    val o = world()
+
+    add(o, "echo ready; sleep 30")
+    assert(until(o, () -> shows(o, "ready")), "ready")
+    o.w.key_down(u32('f'), CMD)
+    frame(o)
+    o.c.key(typed("old"))
+    frame(o)
+    o.c.key(press(Key.Escape))
+    frame(o)
+    assert(!o.w.finding(), "away")
+    frame(o)
+
+    o.w.key_down(u32('f'), CMD)
+    frame(o)
+    assert_eq(o.w.needle.read(), "old")
+    o.c.key(typed("n"))
+    frame(o)
+    o.c.key(typed("ew"))
+    frame(o)
+    assert_eq(o.w.needle.read(), "new")
+
+    // And again while the bar is still up.
+    o.w.key_down(u32('f'), CMD)
+    frame(o)
+    o.c.key(typed("ready"))
+    frame(o)
+    frame(o)
+    assert_eq(o.w.needle.read(), "ready")
+    assert_eq(o.w.found(), "1 of 1")
+end reopened
 
 @test("a title is shortened by whole characters")
 shortening()

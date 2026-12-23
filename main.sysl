@@ -13,7 +13,7 @@ import sh.sysl.terminal.options.{USAGE, parse_options}
 import sh.sysl.terminal.session.{Start, login_shell}
 import sh.sysl.terminal.settings.{Loaded, default_settings, load_settings, settings_file}
 import sh.sysl.terminal.window.{Host, Window, screen, window}
-import sh.sysl.ui_sdl.{Dark, app, appearance, focus, run, set_title, stop}
+import sh.sysl.ui_sdl.{Dark, app, appearance, focus, rest, rest_for, run, set_title, stop, unwatch, watch}
 import sysl.{MacOS, os}
 import sysl.buf.buf
 import sysl.fs.is_dir
@@ -52,7 +52,8 @@ private going(args: []string) -> Result[unit, string]
 
     val browser = opener()
     val w = window(loaded.settings, Host(to_clipboard, clipboard_text, uri -> browser.open(uri), retitle,
-                                         id -> focus(id), stop, () -> appearance() == Dark, os() == MacOS))
+                                         id -> focus(id), stop, fd -> watch(fd).is_ok(), unwatch,
+                                         () -> appearance() == Dark, os() == MacOS))
     val shell = login_shell()
 
     w.open_tab(if o.program != "" then Start(o.program, o.args, o.dir, false)
@@ -62,7 +63,15 @@ private going(args: []string) -> Result[unit, string]
 
     val on_frame: &Fn(real) -> unit = dt ->
         w.tick(dt)
+
+        // Whenever there is a frame to do it in: an opener that has ended costs nothing until then.
         browser.tidy()
+
+        // The window sleeps until a program writes, somebody does something, or this.
+        w.due() match
+            Some(s) -> if s > 0.0 then rest_for(s)
+            None -> rest()
+    end on_frame
 
     run(app("Terminal", () -> screen(w), () -> w.theme().ground, WIDTH, HEIGHT, on_event = e -> heard(w, e),
             font = font, size = f32(loaded.settings.size), control = o.control, hidden = o.control != "",

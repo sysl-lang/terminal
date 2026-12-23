@@ -36,6 +36,11 @@ struct Host
     // Ends the window's loop.
     quit: &Fn() -> unit
 
+    // Has `tick` called when a descriptor has something to read, until told to stop; false when it
+    // cannot be.
+    watch: &Fn(int) -> bool
+    unwatch: &Fn(int) -> unit
+
     system_dark: &Fn() -> bool
     mac: bool
 end Host
@@ -46,6 +51,15 @@ enum Question
     Quit
     Paste(id: int, text: string)
 end Question
+
+// A tab's descriptor while `tick` is called for it.
+private struct Watched
+    id: int
+    fd: int
+end Watched
+
+// How often to look whether a program told to go has gone, in seconds.
+private const LEAVING_LOOK: real = 0.1
 
 // A tab that was closed and whose program has been told to go.
 private struct Leaving
@@ -69,6 +83,9 @@ struct Window
     // field's, as of the last frame drawn; and what the bar has found, while it is up.
     needle: &Signal[string]
     typing_in_find: bool
+
+    // Whether find was just asked for, and what the field holds is to be selected.
+    private[window] select_needle: bool
     private finder: Option[&Finder]
 
     // The size in cells of the terminal in front when last drawn with no bar under it, or 0 by 0.
@@ -78,12 +95,17 @@ struct Window
     private note_left: real
     private flash_left: real
 
+    // Whether the note is new since the last frame's work, whose time then does not count against it:
+    // the window may have slept through all of that.
+    private note_fresh: bool
+
     private settings: Settings
     private host: Host
     private ears: Option[Ears]
     private next_id: int
     private told_title: string
     private leaving: Buf[Leaving]
+    private watched: Buf[Watched]
 
     // ## Tabs
 
@@ -142,6 +164,9 @@ struct Window
     private close_tab(*self, i: int)
         val s = self.tabs.remove(usize(i))
 
+        // Before it is closed, while the number is still its own.
+        self.unwatch(s.id())
+
         if !s.over
             s.hang_up()
             self.leaving.push(Leaving(s, monotonic() + seconds(3)))
@@ -156,6 +181,8 @@ struct Window
 
     private quit(*self)
         for s in self.tabs
+            self.unwatch(s.id())
+
             if !s.over then s.hang_up()
 
         (self.host.quit)()
@@ -241,6 +268,7 @@ struct Window
     say(*self, what: string)
         self.note = what
         self.note_left = NOTE
+        self.note_fresh = true
         invalidate()
 
     // ## Finding
@@ -273,6 +301,10 @@ struct Window
                     f.look_for(self.needle.read())
 
                 (self.host.focus)(FIND)
+
+                // From this key on, though no frame has been drawn since.
+                self.typing_in_find = true
+                self.select_needle = true
             None -> ()
 
         invalidate()
@@ -328,7 +360,8 @@ struct Window
             return true
 
         command_of(key, held, self.host.mac) match
-            // The field's own, while it has the keyboard.
+            // The field's own, while it has the keyboard, as copy, cut, paste and undo are: those are
+            // no command of the window's, and go to whichever view has it.
             Some(SelectAll) if self.typing_in_find -> return false
             Some(c) ->
                 self.command(c)
@@ -399,11 +432,15 @@ struct Window
     // ## A frame's work
 
     /** Everything that is not an answer to a key or a click: what the programs wrote, and what has
-     * been up long enough. `dt` is the seconds since the last call.
+     * been up long enough. `dt` is the seconds since the last call, however long that is: `due` says
+     * when the next is wanted.
      */
     tick(*self, dt: real)
         var i = 0
         var arrived = false
+
+        // **Before anything new is lit**, which none of the time gone by counts against.
+        self.fade(dt)
 
         while i < int(self.tabs.len())
             val s = self.tabs[i]
@@ -413,6 +450,8 @@ struct Window
                 invalidate()
 
                 if self.looks_through(s.id()) then arrived = true
+
+            self.keep_watch(s)
 
             if s.rung
                 self.flash_left = if i == self.at then FLASH else self.flash_left
@@ -433,7 +472,6 @@ struct Window
 
         self.find_on(arrived)
         self.fit_behind()
-        self.fade(dt)
         self.see_off()
 
         val title = self.current().map(s -> s.title()).unwrap_or("")
@@ -442,6 +480,55 @@ struct Window
             self.told_title = title
             (self.host.title)(title)
     end tick
+
+    /** In how many seconds `tick` is wanted though nothing happens meanwhile: 0 for the next frame, and
+     * `None` for not until something does.
+     */
+    due(self) -> Option[real]
+        var soonest: Option[real] = None
+        val want = (s: real) -> soonest = Some(soonest.unwrap_or(s).min(s))
+
+        if self.flash_left > 0.0 then want(self.flash_left)
+        if self.note_left > 0.0 then want(self.note_left)
+        if self.leaving.len() > 0 then want(LEAVING_LOOK)
+        if self.misfit().is_some() then want(0.0)
+        if self.finder.map(f -> f.more).unwrap_or(false) then want(0.0)
+
+        for s in self.tabs
+            s.due() match
+                Some(t) -> want(t)
+                None -> ()
+
+            // One that nothing will be heard of is looked at every frame.
+            if s.fd().is_some() && !self.is_watched(s.id()) then want(0.0)
+
+        soonest
+    end due
+
+    private is_watched(self, id: int) -> bool
+        for w in self.watched
+            if w.id == id then return true
+
+        false
+    end is_watched
+
+    // Is told of what `s` writes for as long as it may write more.
+    private keep_watch(*self, s: &Session) =
+        s.fd() match
+            Some(fd) ->
+                if !self.is_watched(s.id()) && (self.host.watch)(fd) then self.watched.push(Watched(s.id(), fd))
+            None -> self.unwatch(s.id())
+
+    private unwatch(*self, id: int)
+        var i = 0usize
+
+        while i < self.watched.len()
+            if self.watched[i].id == id
+                (self.host.unwatch)(self.watched[i].fd)
+                self.watched.remove(i)
+            else
+                i += 1
+    end unwatch
 
     /** Told what the tab in front has been drawn at, for the tabs behind it to be made the same.
      *
@@ -456,16 +543,22 @@ struct Window
 
     // Gives a tab behind the size the one in front has, so that what its program writes meanwhile is
     // laid out for the window it will be seen in. One a frame, since each lays its scrollback out anew.
-    private fit_behind(*self)
-        if self.rows == 0 then return
+    private fit_behind(*self) =
+        self.misfit() match
+            Some(i) -> self.tabs[i].resize(self.rows, self.cols)
+            None -> ()
+
+    // A tab behind that has not the size of the one in front.
+    private misfit(self) -> Option[int]
+        if self.rows == 0 then return None
 
         for i in 0..<int(self.tabs.len())
             val t = self.tabs[i].view.term
 
-            if i != self.at && (t.rows != self.rows || t.cols != self.cols)
-                self.tabs[i].resize(self.rows, self.cols)
-                return
-    end fit_behind
+            if i != self.at && (t.rows != self.rows || t.cols != self.cols) then return Some(i)
+
+        None
+    end misfit
 
     private fade(*self, dt: real)
         if self.flash_left > 0.0
@@ -473,7 +566,9 @@ struct Window
 
             if self.flash_left <= 0.0 then invalidate()
 
-        if self.note_left > 0.0
+        if self.note_fresh
+            self.note_fresh = false
+        elif self.note_left > 0.0
             self.note_left -= dt
 
             if self.note_left <= 0.0
@@ -505,8 +600,8 @@ end Window
 
 // A window with no tab in it yet.
 window(settings: Settings, host: Host) -> &Window
-    val w: &Window = Window(buf(), -1, settings.size, "", "", None, signal(""), false, None, 0, 0, 0.0, 0.0,
-                            settings, host, None, FIRST_TAB, "", buf())
+    val w: &Window = Window(buf(), -1, settings.size, "", "", None, signal(""), false, false, None, 0, 0, 0.0, 0.0,
+                            false, settings, host, None, FIRST_TAB, "", buf(), buf())
 
     w.ears = Some(Ears(uri -> w.open_link(uri), uri -> w.hovered(uri), host.copy, () -> w.paste()))
     w

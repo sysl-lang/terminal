@@ -50,6 +50,10 @@ scrollback is still being searched. Capitals count only when there is one in wha
 the window wrapped is found across the break.
 
 What the program writes meanwhile is found too. Escape, or going to another tab, puts the bar away.
+Opened again, it has what you last looked for, selected, so typing replaces it.
+
+While you type there, select all, copy, cut, paste, undo and redo are the field's and not the
+terminal's: ⌘ with A, C, X, V and Z on a Mac, Ctrl elsewhere.
 
 ## Links
 
@@ -101,13 +105,10 @@ default.
 
 ## Not yet
 
-- **A character the font lacks is drawn as an empty box**: Chinese, Japanese and Korean, emoji, and
-  Powerline symbols in Menlo.
-- **The window is drawn sixty times a second** whether anything has changed or not, so it uses some
-  processor time at rest.
+- **The cursor does not blink**, whatever a program asks for.
+- **Arabic and the Indic scripts are not shaped**: their letters stand apart.
 - **A shell counts as running a program when it has any child**: a job in the background asks before
   closing, and so does a prompt that keeps a helper running.
-- **⌘A in the find field does nothing**: it does not select what is typed there.
 - The shell is read from `$SHELL` and not from the account.
 
 ## Tests
