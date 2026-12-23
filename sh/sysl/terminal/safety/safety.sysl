@@ -3,8 +3,8 @@ module sh.sysl.terminal.safety
 import sysl.buf.{Buf, buf}
 import sysl.text.{from_utf8_lossy, from_utf8_unchecked}
 
-// What stands between bytes a program wrote, or a page put on the clipboard, and anything outside the
-// screen: a title, a paste, an address handed to the system.
+// What stands between bytes a program wrote and anything outside the screen: a title, an address handed
+// to the system. `vterm` does the same for a paste on its way in.
 //
 // **A program's output is not to be trusted**, because what it writes may be somebody else's: `cat` of a
 // file, a web page in `curl`, a name in a listing. Nothing in it may start anything, open anything, or
@@ -33,36 +33,6 @@ clean_title(raw: string) -> string
 
     from_utf8_unchecked(out.view()).trim()
 end clean_title
-
-// `text`, from the clipboard, as the keys that would have typed it: every line end is Return's carriage
-// return, a tab is a tab, and every other control character is gone, Escape above all.
-clean_paste(text: string) -> string
-    val out: Buf[u8] = buf()
-    var after_return = false
-
-    for ch in from_utf8_lossy(text.bytes).chars
-        val c = u32(ch)
-        val was_return = after_return
-
-        after_return = c == 0x0D
-
-        if c == 0x0A && was_return then continue
-
-        if c == 0x0A || c == 0x0D then out.push(0x0D)
-        elif c == 0x09 || !is_control(c) then out.extend(s"${ch}".bytes)
-
-    from_utf8_unchecked(out.view())
-end clean_paste
-
-// How many times a cleaned paste would press Return.
-returns_in(paste: string) -> int
-    var n = 0
-
-    for b in paste.bytes
-        if b == 0x0D then n += 1
-
-    n
-end returns_in
 
 // Whether `uri` may be handed to the system to open: a web address or a mail one, and nothing in it but
 // the characters an address is written in.

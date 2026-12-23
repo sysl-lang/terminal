@@ -125,6 +125,18 @@ left_behind()
     assert(monotonic() - began < seconds(8), "without waiting for the job")
 end left_behind
 
+@test("a key pressed after a program has ended loses neither its last words nor how it ended")
+late_key()
+    val s = command("/bin/sh", ["-c", "sleep 0.2; echo last words; exit 4"])
+
+    s.tick()
+    sleep(millis(600))
+    s.view.paste("x")
+    assert(until(s, () -> s.over), "ended")
+    assert_eq(s.fault, "sh ended with exit code 4")
+    assert(shows(s, "last words"), s.view.term.text(0))
+end late_key
+
 @test("the title is the program's, cleaned, or else its name")
 titles()
     val s = command("/bin/sh", ["-c", "printf '\\033]0;he\\tl\\342\\200\\256lo\\007'; sleep 30"])

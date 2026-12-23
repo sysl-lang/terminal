@@ -31,5 +31,5 @@ dependencies {
   syslui          { git = "github.com/sysl-lang/syslui",          version = "0.2.12" }
   syslui-sdl      { git = "github.com/sysl-lang/syslui-sdl",      version = "0.2.42" }
   syslui-terminal { git = "github.com/sysl-lang/syslui-terminal", version = "0.1.0" }
-  vterm           { git = "github.com/sysl-lang/vterm",           version = "0.1.1" }
+  vterm           { git = "github.com/sysl-lang/vterm",           version = "0.1.2" }
 }

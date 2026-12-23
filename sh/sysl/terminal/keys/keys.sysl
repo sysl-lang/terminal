@@ -15,6 +15,7 @@ enum Command derives Eq
     GoTo(n: int)
     LastTab
 
+    SelectAll
     Clear
     Find
     FindOlder
@@ -60,6 +61,7 @@ command_of(key: u32, held: Held, mac: bool) -> Option[Command]
     elif c == u32('9') then Some(Command.LastTab)
     elif c == u32('[') && held.shift then Some(Command.PreviousTab)
     elif c == u32(']') && held.shift then Some(Command.NextTab)
+    elif c == u32('a') && !shifted then Some(Command.SelectAll)
     elif c == u32('k') && !shifted then Some(Command.Clear)
     elif c == u32('f') && !shifted then Some(Command.Find)
     elif c == u32('g') then Some(if shifted then Command.FindNewer else Command.FindOlder)

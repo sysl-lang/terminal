@@ -29,21 +29,6 @@ long_title()
     assert_eq(clean_title(from_utf8_unchecked(raw.view())).len, 400usize)
 end long_title
 
-@test("a paste's line ends are Return, once each")
-line_ends()
-    assert_eq(clean_paste("a\nb\r\nc\rd"), "a\rb\rc\rd")
-    assert_eq(clean_paste("\n\n"), "\r\r")
-    assert_eq(clean_paste("\r\n\r\n"), "\r\r")
-    assert_eq(returns_in(clean_paste("a\r\nb\n")), 2)
-    assert_eq(returns_in(clean_paste("one line")), 0)
-end line_ends
-
-@test("a paste cannot carry an escape sequence, nor end its own bracket")
-escapes()
-    assert_eq(clean_paste("a\x1b[201~\rrm"), "a[201~\rrm")
-    assert_eq(clean_paste("\x03\x04\x7f\u{9B}x\ty"), "x\ty")
-end escapes
-
 @test("only web and mail addresses may be opened")
 addresses()
     for good in ["http://a", "https://example.com/a?b=c#d", "HTTPS://EXAMPLE.COM", "mailto:a@b.c"]

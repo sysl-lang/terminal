@@ -1,0 +1,187 @@
+module sh.sysl.terminal.window
+@requires(posix, libc)
+
+import sh.sysl.ui_terminal.TerminalView
+import sh.sysl.vterm.{Search, Terminal, TextRange, search}
+import sysl.buf.{Buf, buf}
+
+// What the find bar has found in one terminal, and the match it is on.
+//
+// **The search is `vterm`'s, read a bounded piece at a time**, so a long scrollback holds no frame up.
+// It goes from the newest line back, and matches are numbered from the newest too: the number of the one
+// the bar is on stands while older ones are still being found.
+
+// Where the bar is to go once the search has got far enough to say which match that is.
+private enum Aim
+    Newest
+    Older
+    Newer
+
+    // The nth from the newest, after the lines were renumbered; and whether it is brought into view.
+    Again(n: int, show: bool)
+end Aim
+
+// Where a match begins: its line, by the id that stays the line's while the scrollback drops older ones.
+private struct Place
+    line: u64
+    col: int
+end Place
+
+private[window] struct Finder
+    view: &TerminalView
+
+    // What is looked for, and whether there is more of the terminal to look through.
+    needle: string
+    more: bool
+
+    // The match the bar is on, counted from the newest, of how many so far: 0 of 0 when there are none.
+    n: int
+    of: int
+
+    private q: Search
+    private aim: Option[Aim]
+    private at: Option[Place]
+
+    // What the line ids mean, and whether the match was in sight when they last meant it.
+    private numbering: u64
+    private in_sight: bool
+
+    /** Looks for `needle` from the newest line back, and goes to the first it comes to.
+     *
+     * **Case counts only when the needle has a capital in it.**
+     */
+    look_for(*self, needle: string)
+        self.needle = needle
+        self.q = search(needle, ignore_case = needle.to_lower() == needle)
+        self.n = 0
+        self.at = None
+        self.aim = Some(Aim.Newest)
+        self.read()
+    end look_for
+
+    /** A frame's work: looks further if there is further to look, and again at what the program has
+     * changed when it has written (`arrived`) or the terminal's size is another. True when what is
+     * marked or counted may have changed.
+     */
+    frame(*self, arrived: bool) -> bool
+        val moved = self.view.term.numbering() != self.numbering
+
+        if !moved then self.in_sight = self.showing()
+        if !self.more && !arrived && !moved then return false
+
+        self.read()
+        true
+    end frame
+
+    /** Goes to the next match towards the oldest, or the newest, and round from the end. */
+    go(*self, older: bool)
+        if self.at.is_some() then self.aim = Some(if older then Aim.Older else Aim.Newer)
+
+        self.read()
+    end go
+
+    /** Marks nothing any more. */
+    put_away(*self) = self.view.clear_highlights()
+
+    /** Looks once more, and marks and counts what has been found. */
+    read(*self)
+        val t = self.view.term
+
+        if t.numbering() != self.numbering
+            self.numbering = t.numbering()
+
+            // **A new size keeps the match by its number**: its line and column are other ones now.
+            if self.at.is_some()
+                self.aim = Some(Aim.Again(self.n, self.in_sight))
+                self.at = None
+
+        self.more = self.q.step(&*t)
+
+        val found = self.q.ranges(&*t)
+
+        self.of = int(found.len())
+        self.settle(t, found)
+        self.view.highlight(found.view(), if self.at.is_some() then self.of - self.n else -1)
+        self.in_sight = self.showing()
+    end read
+
+    // Finds the match the bar is on among `found`, and goes on from it if it is to and can.
+    private settle(*self, t: &Terminal, found: Buf[TextRange])
+        self.at match
+            Some(p) ->
+                // One that has left the scrollback, or was written over, gives way to the next newer.
+                val i = first_from(t, found, p)
+
+                self.stand(t, found, if i < self.of then self.of - i else 1)
+            None -> ()
+
+        // How far the bar is to go, or 0 while it cannot be told.
+        val end = if self.more then 0 else self.of
+        val (to, show) = self.aim match
+            None -> return self.rest(t, found)
+            Some(Aim.Newest) -> (1, true)
+            Some(Aim.Older) -> (if self.n < self.of then self.n + 1 elif self.more then 0 else 1, true)
+            Some(Aim.Newer) -> (if self.n > 1 then self.n - 1 else end, true)
+            Some(Aim.Again(n, show)) -> (if n <= self.of then n else end, show)
+
+        if to > 0 && to <= self.of
+            self.aim = None
+            self.stand(t, found, to)
+
+            if show then self.reveal(t, found[self.of - to])
+        elif !self.more
+            self.aim = None
+            self.rest(t, found)
+    end settle
+
+    // With nowhere to go: the first match a program writes after a search that found none is the one
+    // the bar is on, and the view stays where it is.
+    private rest(*self, t: &Terminal, found: Buf[TextRange]) =
+        if self.at.is_none() then self.stand(t, found, if self.of > 0 then 1 else 0)
+
+    // Is on the `n`th match from the newest, or on none.
+    private stand(*self, t: &Terminal, found: Buf[TextRange], n: int)
+        self.n = if self.of == 0 then 0 else n
+        self.at = None
+
+        if self.n > 0
+            val r = found[self.of - self.n]
+
+            self.at = Some(Place(t.lines_dropped() + u64(r.from_line), r.from_col))
+    end stand
+
+    // Scrolls only to what is not in sight already: a view at the newest line goes on following it.
+    private reveal(self, t: &Terminal, r: TextRange) =
+        if !in_view(t, r.from_line) || !in_view(t, r.to_line) then t.show_line(r.from_line)
+
+    private showing(self) -> bool =
+        self.at match
+            Some(p) ->
+                val dropped = self.view.term.lines_dropped()
+
+                p.line >= dropped && in_view(self.view.term, int(p.line - dropped))
+            None -> false
+end Finder
+
+private[window] finder(view: &TerminalView) -> &Finder =
+    Finder(view, "", false, 0, 0, search(""), None, None, view.term.numbering(), false)
+
+private in_view(t: &Terminal, line: int) -> bool =
+    line >= t.view_line(0) && line < t.view_line(0) + t.rows
+
+// The index of the first of `found`, which is in order, that begins at `p` or after it; past the end
+// when none does.
+private first_from(t: &Terminal, found: Buf[TextRange], p: Place) -> int
+    val dropped = t.lines_dropped()
+    var lo = 0
+    var hi = int(found.len())
+
+    while lo < hi
+        val mid = lo + (hi - lo) / 2
+        val r = found[mid]
+        val line = dropped + u64(r.from_line)
+
+        if line < p.line || line == p.line && r.from_col < p.col then lo = mid + 1 else hi = mid
+
+    lo
+end first_from

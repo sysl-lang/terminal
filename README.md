@@ -31,6 +31,7 @@ The shell is `$SHELL`, or `/bin/sh` where that is not a program's full path.
 | next tab, previous tab | ⇧⌘], ⇧⌘[ or Ctrl-Tab, Ctrl-Shift-Tab | Ctrl-Shift-], Ctrl-Shift-[ or Ctrl-Tab, Ctrl-Shift-Tab |
 | tab 1 to 8, the last tab | ⌘1 to ⌘8, ⌘9 | Ctrl-Shift-1 to 8, Ctrl-Shift-9 |
 | copy, paste | ⌘C, ⌘V | Ctrl-Shift-C, Ctrl-Shift-V |
+| select everything, the scrollback too | ⌘A | Ctrl-Shift-A |
 | find; older, newer | ⌘F; ⌘G, ⇧⌘G | Ctrl-Shift-F; Ctrl-Shift-G, and the Newer button |
 | clear the scrollback | ⌘K | Ctrl-Shift-K |
 | larger, smaller, usual text | ⌘+, ⌘-, ⌘0 | Ctrl-Shift-=, Ctrl-Shift--, Ctrl-Shift-0 |
@@ -39,6 +40,16 @@ The shell is `$SHELL`, or `/bin/sh` where that is not a program's full path.
 
 Every other key is the program's. Drag to select, double-click for a word, triple-click for a line,
 Shift and a click to extend; where a program has taken the mouse, hold Shift to take it back.
+
+## Find
+
+Every match is lit, in the scrollback and on the screen, and the one you are on is lit more strongly.
+The search starts at the newest line and goes back; Return or Older goes further back, Newer forward,
+and either goes round from the end. `2 of 7` counts from the newest, and the 7 grows while a long
+scrollback is still being searched. Capitals count only when there is one in what you look for, and text
+the window wrapped is found across the break.
+
+What the program writes meanwhile is found too. Escape, or going to another tab, puts the bar away.
 
 ## Links
 
@@ -51,8 +62,7 @@ started with the address as its one argument; no shell sees it.
 
 ## What asks first
 
-- Closing a tab, or quitting, while a program is running in it. A shell with a background job counts,
-  and so does one whose prompt keeps a helper running.
+- Closing a tab, or quitting, while a program is running in it.
 - Pasting text with a line end in it, into a program that did not ask to be told of pastes. It would run
   each line as it came. Escape sequences and other control characters are taken out of every paste.
 
@@ -95,7 +105,9 @@ default.
   Powerline symbols in Menlo.
 - **The window is drawn sixty times a second** whether anything has changed or not, so it uses some
   processor time at rest.
-- **Find goes to the line** and does not light up the words found. There is no select all.
+- **A shell counts as running a program when it has any child**: a job in the background asks before
+  closing, and so does a prompt that keeps a helper running.
+- **⌘A in the find field does nothing**: it does not select what is typed there.
 - The shell is read from `$SHELL` and not from the account.
 
 ## Tests

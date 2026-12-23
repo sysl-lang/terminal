@@ -1,0 +1,339 @@
+module sh.sysl.terminal.window
+@requires(posix, libc)
+
+import sh.sysl.ui.{Rect, Recorder, recorder, render}
+import sh.sysl.ui_terminal.{TerminalView, terminal_view}
+import sh.sysl.vterm.terminal
+
+// The find bar's search by itself: a view with no program, fed by hand, and a frame when it is asked for.
+
+// What the view fills behind a match and behind the current one, in the dark theme.
+private[window] const FOUND: u32 = 0x5C4B2E
+private[window] const CURRENT: u32 = 0x8E6C2E
+
+private struct Bench
+    view: &TerminalView
+    f: &Finder
+    c: Recorder
+
+    says(self, n: int, of: int) -> bool = self.f.n == n && self.f.of == of
+
+    // Whether `width` cells from a cell of the view are filled in a colour.
+    filled(*self, col: int, row: int, width: int, color: u32) -> bool
+        self.c.ops.clear()
+        render(self.view, &self.c, Rect(0, 0, 20 * 8 + 10, 5 * 16))
+
+        for op in self.c.ops
+            if op == s"fill ${col * 8},${row * 16} ${width * 8}x16 #${color}" then return true
+
+        false
+    end filled
+
+    marked(*self, color: u32) -> int
+        self.c.ops.clear()
+        render(self.view, &self.c, Rect(0, 0, 20 * 8 + 10, 5 * 16))
+
+        var n = 0
+
+        for op in self.c.ops
+            if op.starts_with("fill") && op.ends_with(s"#${color}") then n += 1
+
+        n
+    end marked
+
+    // Frames until the search is over.
+    finish(*self)
+        while self.f.more
+            self.f.frame(false)
+
+    state(self) -> string = s"${self.f.n} of ${self.f.of}, more ${self.f.more}, view ${self.view.term.view_offset}"
+end Bench
+
+// Five rows of twenty columns, showing `text`.
+private bench(text: string, back: int = 10000) -> &Bench
+    val v = terminal_view(terminal(5, 20, back), 7, b -> ())
+    val b: &Bench = Bench(v, finder(v), recorder())
+
+    b.marked(FOUND)
+    v.feed(text.bytes)
+    b
+end bench
+
+private lines(b: &Bench, n: int, text: string)
+    for _ in 0..<n
+        b.view.feed(s"${text}\r\n".bytes)
+
+@test("every match is lit and the newest is the current one; older and newer move it, and round the ends")
+lit()
+    val b = bench("ab one\r\nab two\r\nab six")
+
+    b.f.look_for("ab")
+    assert(b.says(1, 3), b.state())
+    assert(b.filled(0, 2, 2, CURRENT) && b.filled(0, 0, 2, FOUND) && b.filled(0, 1, 2, FOUND), b.c.dump())
+    b.f.go(true)
+    assert(b.says(2, 3) && b.filled(0, 1, 2, CURRENT), b.state())
+    b.f.go(false)
+    b.f.go(false)
+    assert(b.says(3, 3) && b.filled(0, 0, 2, CURRENT), b.state())
+    b.f.go(true)
+    assert(b.says(1, 3), b.state())
+    assert_eq(b.marked(CURRENT), 1)
+    b.f.put_away()
+    assert_eq(b.marked(CURRENT) + b.marked(FOUND), 0)
+end lit
+
+@test("two on one line are two to go to")
+same_line()
+    val b = bench("ab ab")
+
+    b.f.look_for("ab")
+    assert(b.filled(3, 0, 2, CURRENT), b.c.dump())
+    b.f.go(true)
+    assert(b.filled(0, 0, 2, CURRENT) && b.filled(3, 0, 2, FOUND), b.c.dump())
+end same_line
+
+@test("case counts only when there is a capital in what is looked for")
+case_of_it()
+    val b = bench("one ONE One")
+
+    b.f.look_for("one")
+    assert(b.says(1, 3), b.state())
+    b.f.look_for("One")
+    assert(b.says(1, 1), b.state())
+    b.f.look_for("")
+    assert(b.says(0, 0) && b.marked(FOUND) + b.marked(CURRENT) == 0, b.state())
+end case_of_it
+
+@test("a match across a wrapped line is lit on both its rows")
+wrapped()
+    val b = bench("abcdefghijklmnopqrstuvwxyz")
+
+    b.f.look_for("rstuvw")
+    assert(b.says(1, 1), b.state())
+    assert(b.filled(17, 0, 3, CURRENT) && b.filled(0, 1, 3, CURRENT), b.c.dump())
+end wrapped
+
+@test("the view goes to a match that is out of sight, and stays where it is for one that is not")
+in_sight()
+    val b = bench("ab far\r\n")
+
+    lines(b, 40, "x")
+    b.view.feed("ab near\r\ny".bytes)
+    b.f.look_for("ab")
+    assert(b.says(1, 2) && b.view.term.view_offset == 0, b.state())
+    b.f.go(true)
+    assert(b.view.term.view_line(0) == 0, b.state())
+    assert_eq(b.marked(CURRENT), 1)
+    b.f.go(true)
+    assert(b.says(1, 2) && b.view.term.view_offset == 0, b.state())
+    assert_eq(b.marked(CURRENT), 1)
+end in_sight
+
+@test("a long scrollback is searched over many frames, the current match keeping its number while the count grows")
+settling()
+    val b = bench("ab first\r\n")
+
+    lines(b, 4000, "x")
+    lines(b, 5, "ab")
+    lines(b, 5500, "x")
+    b.view.feed("ab last".bytes)
+    b.f.look_for("ab")
+    assert(b.says(1, 1) && b.f.more, b.state())
+
+    // Older than all there is so far waits for the search to come to it.
+    b.f.go(true)
+    assert(b.says(1, 1) && b.f.more, b.state())
+
+    while b.f.n == 1 && b.f.more
+        b.f.frame(false)
+
+    assert(b.f.n == 2 && b.f.of < 7 && b.f.more, b.state())
+    assert_eq(b.marked(CURRENT), 1)
+    b.finish()
+    assert(b.says(2, 7), b.state())
+    assert(!b.f.frame(false), "nothing more to do")
+end settling
+
+@test("newer than the newest waits for the oldest to be known")
+round_early()
+    val b = bench("ab first\r\n")
+
+    lines(b, 6000, "x")
+    b.view.feed("ab last".bytes)
+    b.f.look_for("ab")
+    b.f.go(false)
+    assert(b.says(1, 1) && b.f.more, b.state())
+    b.finish()
+    assert(b.says(2, 2) && b.view.term.view_line(0) == 0, b.state())
+
+    // And older than the only one there turns out to be is that one.
+    val c = bench("")
+
+    lines(c, 6000, "x")
+    c.view.feed("ab".bytes)
+    c.f.look_for("ab")
+    c.f.go(true)
+    c.finish()
+    assert(c.says(1, 1), c.state())
+end round_early
+
+@test("a match only the far end of a long scrollback has is gone to when it is reached")
+far_away()
+    val b = bench("ab\r\n")
+
+    lines(b, 6000, "x")
+    b.f.look_for("ab")
+    assert(b.says(0, 0) && b.f.more, b.state())
+    b.finish()
+    assert(b.says(1, 1) && b.view.term.view_line(0) == 0, b.state())
+end far_away
+
+@test("what a program writes is found as it comes, and the bar stays on its match and the view on its line")
+arriving()
+    val b = bench("ab one\r\n")
+
+    b.f.look_for("ab")
+    b.view.feed("ab two\r\n".bytes)
+    assert(b.f.frame(true), "looked again")
+    assert(b.says(2, 2) && b.filled(0, 0, 2, CURRENT) && b.filled(0, 1, 2, FOUND), b.state())
+    lines(b, 30, "x")
+    b.f.frame(true)
+    assert(b.says(2, 2) && b.view.term.view_offset == 0, b.state())
+
+    // The first after a search that found none does not pull the view to it.
+    val c = bench("")
+
+    lines(c, 30, "x")
+    c.f.look_for("ab")
+    assert(c.says(0, 0) && !c.f.more, c.state())
+    c.view.term.scroll_view(20)
+    c.view.feed("ab".bytes)
+
+    val back = c.view.term.view_offset
+
+    c.f.frame(true)
+    assert(c.says(1, 1) && c.view.term.view_offset == back, c.state())
+end arriving
+
+@test("text written over is found no more")
+written_over()
+    val b = bench("ab one\r\nab two")
+
+    b.f.look_for("ab")
+    b.view.feed("\r\x1b[2Kgone".bytes)
+    b.f.frame(true)
+    assert(b.says(1, 1) && b.marked(FOUND) == 0 && b.filled(0, 0, 2, CURRENT), b.state())
+    b.view.feed("\x1b[2J".bytes)
+    b.f.frame(true)
+    assert(b.says(0, 0) && b.marked(CURRENT) == 0, b.state())
+end written_over
+
+@test("a match the scrollback has dropped gives way to the oldest there is")
+trimmed()
+    val b = bench("", back = 20)
+
+    for i in 0..<20
+        b.view.feed(s"ab ${i}\r\n".bytes)
+
+    b.f.look_for("ab")
+    b.f.go(false)
+    assert(b.says(20, 20), b.state())
+
+    // Twelve more lines, of which nine push old ones out.
+    lines(b, 12, "x")
+    b.f.frame(true)
+    assert(b.f.of < 20 && b.f.n == b.f.of, b.state())
+
+    val first = b.view.term.row_text(b.view.term.line(0))
+
+    assert(first.starts_with("ab "), first)
+    b.f.go(true)
+    assert(b.says(1, b.f.of), b.state())
+    lines(b, 60, "x")
+    b.f.frame(true)
+    assert(b.says(0, 0), b.state())
+end trimmed
+
+@test("a match in the middle keeps its place while older ones are dropped")
+kept()
+    val b = bench("", back = 20)
+
+    for i in 0..<20
+        b.view.feed(s"ab ${i}\r\n".bytes)
+
+    b.f.look_for("ab")
+    b.f.go(true)
+    b.f.go(true)
+
+    val n = b.f.n
+
+    lines(b, 12, "x")
+    b.f.frame(true)
+    assert(b.f.n == n && b.f.of < 20, b.state())
+end kept
+
+@test("a new size keeps the match and its number, and keeps it in sight")
+new_size()
+    val b = bench("ab first and some more words\r\n")
+
+    lines(b, 30, "ab and more words than a row has room for")
+    b.f.look_for("ab")
+
+    for _ in 0..<12
+        b.f.go(true)
+
+    assert(b.says(13, 31), b.state())
+    b.view.resize(4, 11)
+    assert(b.f.frame(false), "looked again")
+    assert(b.says(13, 31), b.state())
+    assert(b.view.term.visible_row(0).cells.len() == 11, "narrower")
+
+    val t = b.view.term
+    var seen = false
+
+    for i in 0..<t.rows
+        if t.row_text(t.visible_row(i)).starts_with("ab and") then seen = true
+
+    assert(seen, b.state())
+
+    // One the person has scrolled away from does not call the view back.
+    b.view.to_bottom()
+    b.f.frame(false)
+    b.view.resize(5, 20)
+    b.f.frame(false)
+    assert(b.says(13, 31) && b.view.term.view_offset == 0, b.state())
+end new_size
+
+@test("a new size in the middle of a long search does not lose the match")
+new_size_early()
+    val b = bench("ab first\r\n")
+
+    lines(b, 9000, "ab")
+    b.f.look_for("ab")
+
+    while b.f.of < 5000
+        b.f.frame(false)
+
+    b.f.go(false)
+    b.finish()
+    assert(b.says(9001, 9001), b.state())
+    b.view.resize(5, 12)
+    b.f.frame(false)
+    assert(b.f.more && b.f.of < 9001, b.state())
+    b.finish()
+    assert(b.says(9001, 9001) && b.view.term.view_line(0) == 0, b.state())
+end new_size_early
+
+@test("the other screen is searched by itself, and the first one again after it")
+alternate()
+    val b = bench("ab\r\n1\r\n2\r\n3\r\n4\r\nab ab")
+
+    b.f.look_for("ab")
+    assert(b.says(1, 3), b.state())
+    b.view.feed("\x1b[?1049h\x1b[Hab".bytes)
+    b.f.frame(true)
+    assert(b.says(1, 1) && b.filled(0, 0, 2, CURRENT), b.state())
+    b.view.feed("\x1b[?1049l".bytes)
+    b.f.frame(true)
+    assert(b.f.of == 3 && b.f.n > 0, b.state())
+end alternate

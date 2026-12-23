@@ -1,12 +1,11 @@
 module sh.sysl.terminal.window
 @requires(posix, libc)
 
-import sh.sysl.terminal.finder.{matches, show_line}
 import sh.sysl.terminal.keys.{Command, Held, command_of}
-import sh.sysl.terminal.safety.{clean_paste, returns_in}
 import sh.sysl.terminal.session.{Ears, Session, Start, login_shell, start}
 import sh.sysl.terminal.settings.{Look, MAX_SIZE, MIN_SIZE, Settings}
 import sh.sysl.ui.{Signal, Theme, dark, invalidate, light, signal}
+import sh.sysl.vterm.paste_text
 import sysl.buf.{Buf, buf}
 import sysl.time.{Duration, monotonic, seconds}
 
@@ -66,12 +65,15 @@ struct Window
     note: string
     asking: Option[Question]
 
-    // The find bar.
-    finding: bool
+    // What the find field holds, which is kept while the bar is away; whether the keyboard is the
+    // field's, as of the last frame drawn; and what the bar has found, while it is up.
     needle: &Signal[string]
-    private searched: string
-    private found: Buf[int]
-    private found_at: int
+    typing_in_find: bool
+    private finder: Option[&Finder]
+
+    // The size in cells of the terminal in front when last drawn with no bar under it, or 0 by 0.
+    private rows: int
+    private cols: int
 
     private note_left: real
     private flash_left: real
@@ -100,14 +102,16 @@ struct Window
         Ok(())
     end open_tab
 
-    /** Shows tab `i`, if there is one. */
+    /** Shows tab `i`, if there is one. The find bar goes away with the tab it was looking through. */
     go(*self, i: int)
         if i < 0 || i >= int(self.tabs.len()) then return
 
         self.at = i
         self.hover = ""
         self.tabs[i].rung = false
-        self.close_find()
+
+        if !self.looks_through(self.tabs[i].id()) then self.close_find()
+
         invalidate()
     end go
 
@@ -212,9 +216,9 @@ struct Window
         val s = self.current() match
             Some(s) -> s
             None -> return
-        val text = clean_paste((self.host.clipboard)())
+        val text = (self.host.clipboard)()
 
-        if s.over || text == "" then return
+        if s.over || paste_text(text) == "" then return
 
         // **A program that asked for its pastes to be bracketed knows this one from typing**, and any
         // other would run each line as it came.
@@ -241,22 +245,47 @@ struct Window
 
     // ## Finding
 
-    /** Which of how many the find bar is on, counted from the newest: (0, 0) when there are none. */
-    found_of(self) -> (int, int)
-        val n = int(self.found.len())
+    /** Whether the find bar is up. */
+    finding(self) -> bool = self.finder.is_some()
 
-        if n == 0 then (0, 0) else (n - self.found_at, n)
-    end found_of
+    /** What the find bar says of its search: which match it is on, counted from the newest, of how
+     * many so far; "none" only once there is nowhere left to look.
+     */
+    found(self) -> string =
+        self.finder match
+            Some(f) ->
+                if f.needle == "" then ""
+                elif f.of > 0 then s"${if f.n < f.of then f.n else f.of} of ${f.of}"
+                elif f.more then "…"
+                else "none"
+            None -> ""
+
+    // Whether the find bar is up for the tab with this id.
+    private looks_through(self, id: int) -> bool = self.finder.map(f -> f.view.id == id).unwrap_or(false)
 
     private open_find(*self)
-        self.finding = true
-        self.searched = ""
-        (self.host.focus)(FIND)
-        invalidate()
+        self.current() match
+            Some(s) ->
+                if !self.finding()
+                    val f = finder(s.view)
 
-    /** Puts the find bar away and gives the keyboard back to the program. */
+                    self.finder = Some(f)
+                    f.look_for(self.needle.read())
+
+                (self.host.focus)(FIND)
+            None -> ()
+
+        invalidate()
+    end open_find
+
+    /** Puts the find bar away, with its marks, and gives the keyboard back to the program. */
     close_find(*self)
-        self.finding = false
+        self.finder match
+            Some(f) -> f.put_away()
+            None -> ()
+
+        self.finder = None
+        self.typing_in_find = false
         self.current() match
             Some(s) -> (self.host.focus)(s.id())
             None -> ()
@@ -264,46 +293,27 @@ struct Window
         invalidate()
     end close_find
 
-    // Looks again for what is in the field, and goes to the newest.
-    private search(*self)
-        self.searched = self.needle.read()
-        self.current() match
-            Some(s) ->
-                self.found = matches(s.view.term, self.searched)
-                self.found_at = int(self.found.len()) - 1
-                self.show_found(s)
-            None -> ()
-
-        invalidate()
-    end search
-
     /** Goes to the next match towards the oldest, or the newest, and round from the end. */
     find_next(*self, older: bool)
-        if !self.finding
-            self.open_find()
-            return
+        self.finder match
+            Some(f) ->
+                // Return in the field may come in the same frame as the last letter.
+                if f.needle != self.needle.read() then f.look_for(self.needle.read()) else f.go(older)
 
-        self.current() match
-            Some(s) ->
-                // The program may have written more since.
-                self.found = matches(s.view.term, self.searched)
-
-                val n = int(self.found.len())
-
-                if n > 0
-                    val i = if self.found_at >= n || self.found_at < 0 then n - 1 else self.found_at
-
-                    self.found_at = (i + (if older then n - 1 else 1)) % n
-
-                self.show_found(s)
-            None -> ()
-
-        invalidate()
+                invalidate()
+            None -> self.open_find()
     end find_next
 
-    private show_found(self, s: &Session) =
-        if self.found_at >= 0 && self.found_at < int(self.found.len())
-            show_line(s.view.term, self.found[self.found_at])
+    // The find bar's part of a frame: `arrived` when the program it looks through has written.
+    private find_on(*self, arrived: bool) =
+        self.finder match
+            Some(f) ->
+                if f.needle != self.needle.read()
+                    f.look_for(self.needle.read())
+                    invalidate()
+                elif f.frame(arrived)
+                    invalidate()
+            None -> ()
 
     // ## Keys
 
@@ -318,6 +328,8 @@ struct Window
             return true
 
         command_of(key, held, self.host.mac) match
+            // The field's own, while it has the keyboard.
+            Some(SelectAll) if self.typing_in_find -> return false
             Some(c) ->
                 self.command(c)
                 return true
@@ -326,7 +338,7 @@ struct Window
         self.current() match
             Some(s) ->
                 // A program that failed is read, and Return puts it away.
-                if s.over && key == 0x0D && !self.finding
+                if s.over && key == 0x0D && !self.finding()
                     self.close_tab(self.at)
                     return true
             None -> ()
@@ -345,6 +357,7 @@ struct Window
             PreviousTab -> self.go_round(-1)
             GoTo(n) -> self.go(n)
             LastTab -> self.go(int(self.tabs.len()) - 1)
+            SelectAll -> self.select_all()
             Clear -> self.clear()
             Find -> self.open_find()
             FindOlder -> self.find_next(true)
@@ -360,14 +373,22 @@ struct Window
             Ok(_) -> ()
             Err(why) -> self.say(why)
 
+    private select_all(*self)
+        self.current() match
+            Some(s) -> s.view.select_all()
+            None -> ()
+
+        invalidate()
+    end select_all
+
     private clear(*self)
         self.current() match
             Some(s) ->
                 s.view.to_bottom()
                 s.view.term.scrollback.clear()
-                self.searched = ""
             None -> ()
 
+        self.find_on(true)
         invalidate()
     end clear
 
@@ -382,12 +403,16 @@ struct Window
      */
     tick(*self, dt: real)
         var i = 0
+        var arrived = false
 
         while i < int(self.tabs.len())
             val s = self.tabs[i]
 
             // **Only a change asks for the window to be drawn again.**
-            if s.tick() then invalidate()
+            if s.tick()
+                invalidate()
+
+                if self.looks_through(s.id()) then arrived = true
 
             if s.rung
                 self.flash_left = if i == self.at then FLASH else self.flash_left
@@ -405,8 +430,9 @@ struct Window
         end while
 
         if self.asking.is_some() && self.question().is_none() then self.answer(false)
-        if self.finding && self.needle.read() != self.searched then self.search()
 
+        self.find_on(arrived)
+        self.fit_behind()
         self.fade(dt)
         self.see_off()
 
@@ -416,6 +442,30 @@ struct Window
             self.told_title = title
             (self.host.title)(title)
     end tick
+
+    /** Told what the tab in front has been drawn at, for the tabs behind it to be made the same.
+     *
+     * **A bar does not count**: it comes and goes, and no program behind should hear of it.
+     */
+    drawn(*self, front: &Session)
+        if self.finding() || self.asking.is_some() || front.over then return
+
+        self.rows = front.view.term.rows
+        self.cols = front.view.term.cols
+    end drawn
+
+    // Gives a tab behind the size the one in front has, so that what its program writes meanwhile is
+    // laid out for the window it will be seen in. One a frame, since each lays its scrollback out anew.
+    private fit_behind(*self)
+        if self.rows == 0 then return
+
+        for i in 0..<int(self.tabs.len())
+            val t = self.tabs[i].view.term
+
+            if i != self.at && (t.rows != self.rows || t.cols != self.cols)
+                self.tabs[i].resize(self.rows, self.cols)
+                return
+    end fit_behind
 
     private fade(*self, dt: real)
         if self.flash_left > 0.0
@@ -455,12 +505,22 @@ end Window
 
 // A window with no tab in it yet.
 window(settings: Settings, host: Host) -> &Window
-    val w: &Window = Window(buf(), -1, settings.size, "", "", None, false, signal(""), "", buf(), -1, 0.0, 0.0,
+    val w: &Window = Window(buf(), -1, settings.size, "", "", None, signal(""), false, None, 0, 0, 0.0, 0.0,
                             settings, host, None, FIRST_TAB, "", buf())
 
     w.ears = Some(Ears(uri -> w.open_link(uri), uri -> w.hovered(uri), host.copy, () -> w.paste()))
     w
 end window
+
+// How many times pasting `text` would press Return.
+returns_in(text: string) -> int
+    var n = 0
+
+    for b in paste_text(text).bytes
+        if b == 0x0D then n += 1
+
+    n
+end returns_in
 
 // `s`, or as much of it as `n` characters hold with an ellipsis at the end.
 short(s: string, n: int) -> string

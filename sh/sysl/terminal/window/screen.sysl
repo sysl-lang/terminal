@@ -2,6 +2,7 @@ module sh.sysl.terminal.window
 @requires(posix, libc)
 
 import sh.sysl.terminal.keys.Command
+import sh.sysl.terminal.session.Session
 import sh.sysl.ui.{Canvas, Rect, Role, Size, Variant, View, button, column, row, spacer, text, text_field}
 import sysl.buf.{Buf, buf}
 
@@ -18,10 +19,10 @@ screen(w: &Window) -> &View
 
     w.current() match
         // The margin keeps the first column off the window's edge.
-        Some(s) -> parts.push(Stage(s.view.font_size(real(w.size)).pad(top = 2, left = 4), w))
+        Some(s) -> parts.push(Stage(s.view.font_size(real(w.size)).pad(top = 2, left = 4), s, w))
         None -> ()
 
-    if w.finding then parts.push(find_bar(w))
+    if w.finding() then parts.push(find_bar(w))
 
     w.question() match
         Some((words, yes)) -> parts.push(bar([text(words), spacer(),
@@ -56,17 +57,13 @@ private tab_strip(w: &Window) -> &View
     row(parts.view(), 4).padding(4).panel(0)
 end tab_strip
 
-private find_bar(w: &Window) -> &View
-    val (n, of) = w.found_of()
-    val count = if w.needle.read() == "" then "" elif of == 0 then "none" else s"${n} of ${of}"
-
+private find_bar(w: &Window) -> &View =
     bar([text("Find"), text_field(w.needle, FIND, 260, "", on_enter = () -> w.command(Command.FindOlder),
                                   on_escape = () -> w.close_find()),
-         text(count), spacer(),
+         text(w.found()), spacer(),
          button("Older", () -> w.command(Command.FindOlder), Role.Primary, Variant.Soft),
          button("Newer", () -> w.command(Command.FindNewer), Role.Primary, Variant.Soft),
          button("Done", () -> w.close_find())])
-end find_bar
 
 // The terminal, with what is said over it: where the link under the pointer goes, a note, a bell.
 //
@@ -76,6 +73,7 @@ end find_bar
 // bottom would then be under the pointer and not, by turns.
 private struct Stage
     terminal: &View
+    session: &Session
     w: &Window
 end Stage
 
@@ -89,6 +87,8 @@ impl View for Stage
 
     paint(&self, c: *Canvas, r: Rect)
         self.terminal.paint(c, r)
+        self.w.drawn(self.session)
+        self.w.typing_in_find = c.focus() == FIND
 
         if self.w.flashing() then c.stroke(r, c.theme().warning, EDGE, 0, 0)
 

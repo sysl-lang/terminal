@@ -306,6 +306,30 @@ pasting()
     assert(until(o, () -> shows(o, "three")), "allowed")
 end pasting
 
+@test("a paste is asked about by the Returns it would press, however its lines end")
+returns()
+    assert_eq(returns_in("a\r\nb\n"), 2)
+    assert_eq(returns_in("\r\n\r\n"), 2)
+    assert_eq(returns_in("a\rb"), 1)
+    assert_eq(returns_in("one\x1b[31m line\t"), 0)
+end returns
+
+@test("a paste of nothing but control characters is no paste")
+empty_paste()
+    val o = world()
+
+    add(o, "printf '\\033[?2004hready'; cat -v")
+    assert(until(o, () -> shows(o, "ready")), "ready")
+    o.told.clipboard = "\x1b\x03"
+    o.c.key(press(Key.Typed("v"), cmd = true))
+
+    for _ in 0..<20
+        frame(o)
+        sleep(millis(5))
+
+    assert_eq(o.w.current().unwrap().view.term.text(0), "ready")
+end empty_paste
+
 @test("a program that asked for bracketed pastes is given several lines unasked")
 bracketed()
     val o = world()
@@ -390,21 +414,163 @@ finding()
     o.c.key(typed("match"))
     frame(o)
     frame(o)
-    assert(o.w.found_of() == (1, 3), "the newest of three")
+    assert_eq(o.w.found(), "1 of 3")
+    assert(drew(o, "1 of 3"), "and it says so")
     assert(shows(o, "end"), "the screen itself has not moved")
     assert(o.w.current().unwrap().view.term.view_offset > 0, "but the view has")
+    assert_eq(lit(o, CURRENT), 1)
 
     o.w.command(Command.FindOlder)
-    assert(o.w.found_of() == (2, 3), "older")
+    assert_eq(o.w.found(), "2 of 3")
     o.w.command(Command.FindNewer)
     o.w.command(Command.FindNewer)
-    assert(o.w.found_of() == (3, 3), "round to the oldest")
+    assert_eq(o.w.found(), "3 of 3")
 
     o.c.key(press(Key.Escape))
     frame(o)
-    assert(!o.w.finding, "put away")
+    assert(!o.w.finding(), "put away")
     assert_eq(o.told.focused[o.told.focused.len() - 1], o.w.current().unwrap().id())
+    frame(o)
+    assert_eq(lit(o, CURRENT) + lit(o, FOUND), 0)
+
+    // What was looked for is still in the field when the bar comes back.
+    o.w.key_down(u32('g'), CMD)
+    frame(o)
+    frame(o)
+    assert_eq(o.w.found(), "1 of 3")
+    assert_eq(lit(o, CURRENT), 1)
 end finding
+
+// How many stretches of the screen are filled in a colour.
+private lit(o: &World, color: u32) -> int
+    var n = 0
+
+    for op in o.c.ops
+        if op.starts_with("fill") && op.ends_with(s"#${color}") then n += 1
+
+    n
+end lit
+
+private look_for(o: &World, what: string)
+    o.w.key_down(u32('f'), CMD)
+    frame(o)
+    o.w.needle.set(what)
+    frame(o)
+    frame(o)
+end look_for
+
+@test("the find bar says when there is nothing, and nothing when nothing is looked for")
+finding_none()
+    val o = world()
+
+    add(o, "echo ready; sleep 30")
+    assert(until(o, () -> shows(o, "ready")), "ready")
+    assert_eq(o.w.found(), "")
+    look_for(o, "absent")
+    assert_eq(o.w.found(), "none")
+    look_for(o, "")
+    assert_eq(o.w.found(), "")
+end finding_none
+
+@test("the find bar takes in what the program goes on to write")
+finding_more()
+    val o = world()
+
+    add(o, "echo match; read x; echo match again; read x")
+    assert(until(o, () -> shows(o, "match")), "written")
+    look_for(o, "match")
+    assert_eq(o.w.found(), "1 of 1")
+    o.w.current().unwrap().view.paste("\n")
+    assert(until(o, () -> o.w.found() == "2 of 2"), o.w.found())
+    frame(o)
+    assert(lit(o, CURRENT) == 1 && lit(o, FOUND) == 1, o.c.dump())
+end finding_more
+
+@test("going to another tab puts the find bar and its marks away; one behind that closes does not")
+finding_and_tabs()
+    val o = world()
+
+    add(o, "echo match; sleep 30")
+    add(o, "sleep 0.4")
+    o.w.go(0)
+    assert(until(o, () -> shows(o, "match")), "written")
+    look_for(o, "match")
+    assert_eq(o.w.found(), "1 of 1")
+    assert(until(o, () -> o.w.tabs.len() == 1), "the one behind has ended")
+    frame(o)
+    assert(o.w.finding() && lit(o, CURRENT) == 1, "still up")
+
+    add(o, "sleep 30")
+    frame(o)
+    assert(!o.w.finding(), "away")
+    assert_eq(o.told.focused[o.told.focused.len() - 1], o.w.current().unwrap().id())
+    o.w.go(0)
+    frame(o)
+    assert_eq(lit(o, CURRENT) + lit(o, FOUND), 0)
+end finding_and_tabs
+
+@test("clearing while the find bar is up leaves what is on the screen found")
+finding_cleared()
+    val o = world()
+
+    add(o, "echo match; seq 1 60; echo match; sleep 30")
+    assert(until(o, () -> o.w.current().unwrap().view.term.scrollback_len() > 20 && shows(o, "match")), "written")
+    look_for(o, "match")
+    assert_eq(o.w.found(), "1 of 2")
+    o.w.command(Command.FindOlder)
+    o.w.command(Command.Clear)
+    assert_eq(o.w.found(), "1 of 1")
+end finding_cleared
+
+@test("everything is selected and copied, and in the find field the key is the field's")
+selecting_all()
+    val o = world()
+
+    add(o, "echo first; seq 1 60; echo last; sleep 30")
+    assert(until(o, () -> shows(o, "last")), "written")
+    assert(o.w.key_down(u32('a'), CMD), "the window's")
+    o.c.key(press(Key.Typed("c"), cmd = true))
+    frame(o)
+    assert_eq(o.told.copied.len(), 1usize)
+    assert(o.told.copied[0].starts_with("first\n1\n") && o.told.copied[0].ends_with("60\nlast"), o.told.copied[0])
+
+    o.w.current().unwrap().view.deselect()
+    o.w.key_down(u32('f'), CMD)
+    frame(o)
+    assert(!o.w.key_down(u32('a'), CMD), "the field's")
+    assert_eq(o.w.current().unwrap().view.selected(), "")
+    o.w.close_find()
+    assert(o.w.key_down(u32('a'), CMD), "the window's again")
+end selecting_all
+
+@test("a tab behind is told the size the one in front has, and not of a bar that comes and goes")
+behind()
+    val o = world()
+
+    // Two tabs before the first is drawn, so the strip is already there.
+    add(o, "trap 'stty size' WINCH; echo ready; while :; do sleep 0.05; done")
+    add(o, "sleep 30")
+
+    val back = o.w.tabs[0].view.term
+    val front = o.w.tabs[1].view.term
+
+    assert(until(o, () -> back.cols == front.cols && back.rows == front.rows), "the same")
+    assert(front.cols != 80, "and not the size it began with")
+
+    val want = s"${front.rows} ${front.cols}"
+
+    assert(until(o, () -> back.text(1) == want || back.text(0) == want), back.text(1))
+
+    val rows = back.rows
+
+    look_for(o, "x")
+
+    for _ in 0..<5
+        frame(o)
+
+    assert(front.rows < rows, "the bar takes room")
+    assert_eq(back.rows, rows)
+end behind
 
 @test("clearing empties the scrollback and leaves the screen")
 clearing()
