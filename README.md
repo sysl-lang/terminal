@@ -103,8 +103,17 @@ theme = system
 A line that is wrong is reported when the terminal starts, and only its own setting stays at the
 default.
 
+What the font lacks, Chinese, Japanese and Korean, symbols and emoji, is drawn from the system's fonts.
+
+## At rest
+
+The window sleeps until a program writes, in any tab, or somebody does something. A tab behind is read
+as it is written to, so a program there never waits to be looked at.
+
 ## Not yet
 
+- **A program that writes short lines without end, such as `yes`, makes the window slow to answer**:
+  Ctrl-C stops it, but may take a second or so.
 - **The cursor does not blink**, whatever a program asks for.
 - **Arabic and the Indic scripts are not shaped**: their letters stand apart.
 - **A shell counts as running a program when it has any child**: a job in the background asks before
