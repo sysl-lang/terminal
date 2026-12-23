@@ -175,7 +175,7 @@ struct Window
         self.asking match
             None -> None
             Some(Question.CloseTab(id)) -> self.index_of(id) match
-                Some(i) -> Some((s"${short(self.tabs[i].title(), 40)} is still running. Close this tab and end it?",
+                Some(i) -> Some((s"A program is still running in '${short(self.tabs[i].title(), 40)}'. Close it?",
                                  "Close"))
                 None -> None
             Some(Question.Quit) -> Some(("Programs are still running. Quit and end them?", "Quit"))

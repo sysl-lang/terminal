@@ -17,14 +17,15 @@ screen(w: &Window) -> &View
     if w.tabs.len() > 1 then parts.push(tab_strip(w))
 
     w.current() match
-        Some(s) -> parts.push(Stage(s.view.font_size(real(w.size)), w))
+        // The margin keeps the first column off the window's edge.
+        Some(s) -> parts.push(Stage(s.view.font_size(real(w.size)).pad(top = 2, left = 4), w))
         None -> ()
 
     if w.finding then parts.push(find_bar(w))
 
     w.question() match
         Some((words, yes)) -> parts.push(bar([text(words), spacer(),
-                                              button("Cancel", () -> w.answer(false), Role.Secondary, Variant.Soft),
+                                              button("Cancel", () -> w.answer(false), Role.Primary, Variant.Soft),
                                               button(yes, () -> w.answer(true))]))
         None -> w.current() match
             Some(s) -> if s.over then parts.push(bar([text(s.fault), spacer(),
@@ -48,9 +49,8 @@ private tab_strip(w: &Window) -> &View
         // A dot is a bell that rang while the tab was behind another.
         val name = if s.rung then s"• ${short(s.title(), TAB_TITLE)}" else short(s.title(), TAB_TITLE)
 
-        parts.push(button(name, () -> w.go(i), if front then Role.Primary else Role.Secondary,
-                          if front then Variant.Filled else Variant.Soft))
-        parts.push(button("×", () -> w.ask_to_close(i), Role.Secondary, Variant.Soft))
+        parts.push(button(name, () -> w.go(i), Role.Primary, if front then Variant.Filled else Variant.Soft))
+        parts.push(button("×", () -> w.ask_to_close(i), Role.Primary, Variant.Soft))
 
     parts.push(spacer())
     row(parts.view(), 4).padding(4).panel(0)
@@ -63,8 +63,8 @@ private find_bar(w: &Window) -> &View
     bar([text("Find"), text_field(w.needle, FIND, 260, "", on_enter = () -> w.command(Command.FindOlder),
                                   on_escape = () -> w.close_find()),
          text(count), spacer(),
-         button("Older", () -> w.command(Command.FindOlder), Role.Secondary, Variant.Soft),
-         button("Newer", () -> w.command(Command.FindNewer), Role.Secondary, Variant.Soft),
+         button("Older", () -> w.command(Command.FindOlder), Role.Primary, Variant.Soft),
+         button("Newer", () -> w.command(Command.FindNewer), Role.Primary, Variant.Soft),
          button("Done", () -> w.close_find())])
 end find_bar
 
