@@ -28,8 +28,8 @@ requires {
 // for asking a font whether it is monospaced.
 dependencies {
   plutovg         { git = "github.com/sysl-lang/plutovg",         version = "0.2.10" }
-  syslui          { git = "github.com/sysl-lang/syslui",          version = "0.3.0" }
-  syslui-sdl      { git = "github.com/sysl-lang/syslui-sdl",      version = "0.3.0" }
+  syslui          { git = "github.com/sysl-lang/syslui",          version = "0.3.3" }
+  syslui-sdl      { git = "github.com/sysl-lang/syslui-sdl",      version = "0.3.3" }
   syslui-terminal { git = "github.com/sysl-lang/syslui-terminal", version = "0.1.0" }
   vterm           { git = "github.com/sysl-lang/vterm",           version = "0.1.4" }
 }
